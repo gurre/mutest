@@ -1,18 +1,14 @@
 package main
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"pgregory.net/rapid"
-
 	"github.com/gurre/mutest/internal/ledger"
 	"github.com/gurre/mutest/internal/mutant"
 	"github.com/gurre/mutest/internal/mutation"
-	"github.com/gurre/mutest/internal/schema"
 	"github.com/gurre/mutest/internal/scorecard"
 )
 
@@ -231,101 +227,29 @@ func TestAPackageThatChangedWhileTheSweepStartedKeepsNothing(t *testing.T) {
 	}
 }
 
-// TestASharedBuildsVerdictIsKeptOnlyOnceTheSweepFinished covers holding and release. It exists
-// because the bench checks a shared build's verdicts only after every trial: a sweep that stops
-// early, or is killed outright, must leave none of them kept unchecked, while the verdicts of
-// defects that had a build of their own — most of a -limit session — must still be kept.
-func TestASharedBuildsVerdictIsKeptOnlyOnceTheSweepFinished(t *testing.T) {
-	for _, finished := range []bool{false, true} {
-		root, mutants := subjectModule(t)
-		prints := map[string]ledger.Fingerprint{"subject": "one"}
-		book := bookWith(t, prints, nil, nil)
-		settled := settle(mutants, kept{book: book, prints: prints})
-		settled.markShared(root)
-
-		for _, defect := range mutants {
-			settled.record(mutant.Result{Mutant: defect, Outcome: mutant.Killed})
-		}
-
-		// Before release, as a sweep killed outright would leave it: nothing shared is on disk.
-		midway, err := ledger.Open(book.Path(), prints)
-		if err != nil {
-			t.Fatalf("reopening: %v", err)
-		}
-		var fault error
-		if !finished {
-			fault = errors.New("it was interrupted")
-		}
-		settled.release(fault)
-		after, err := ledger.Open(book.Path(), prints)
-		if err != nil {
-			t.Fatalf("reopening: %v", err)
-		}
-
-		sawShared, sawOwn := false, false
-		for _, defect := range mutants {
-			inCondition := defect.Operator == "conditional-boundary" || defect.Operator == "negate-conditional"
-			_, keptMidway := midway.Verdict("one", defect)
-			_, keptAfter := after.Verdict("one", defect)
-			switch {
-			case inCondition && keptMidway:
-				t.Errorf("%s could have shared a build and was written before the sweep finished", defect)
-			case inCondition && keptAfter != finished:
-				t.Errorf("finished=%v: %s kept=%v", finished, defect, keptAfter)
-			case defect.Operator == "remove-statement" && !keptMidway:
-				t.Errorf("%s had a build of its own and was not kept as it landed", defect)
-			}
-			sawShared = sawShared || inCondition
-			sawOwn = sawOwn || defect.Operator == "remove-statement"
-		}
-		if !sawShared || !sawOwn {
-			t.Fatalf("the fixture must hold both kinds of defect, got %v", mutants)
-		}
-	}
-}
-
-// TestTheSharedSetHoldsEveryDefectAnySubsetWouldShare covers the estimate markShared makes, as a
-// property over which defects the bench lays out together. It exists because the bench lays only
-// the subset that type-checks, and the schema sets a defect apart depending on its neighbours; a
-// defect the bench shares that markShared missed would be kept unchecked.
-func TestTheSharedSetHoldsEveryDefectAnySubsetWouldShare(t *testing.T) {
-	root := t.TempDir()
-	for name, body := range map[string]string{
-		"go.mod": "module example\n\ngo 1.23\n",
-		// The condition inside the function literal is a statement of its own inside the outer
-		// condition, which is the one case where the schema sets a defect apart for its neighbours.
-		"subject/s.go": "package subject\n\nfunc F(a, b, c int, p bool) bool {\n\tif call(func() bool { return a < b }) && c > 0 {\n\t\treturn a+1 > c\n\t}\n\n\treturn p || a != c\n}\n\nfunc call(f func() bool) bool { return f() }\n",
-	} {
-		path := filepath.Join(root, filepath.FromSlash(name))
-		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-			t.Fatalf("creating %s: %v", name, err)
-		}
-		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-			t.Fatalf("writing %s: %v", name, err)
-		}
-	}
-	enumeration, err := mutation.Enumerate(root, "subject")
-	if err != nil {
-		t.Fatalf("enumerating: %v", err)
-	}
-	sources, err := packageSourcesOf(root, "subject")
-	if err != nil {
-		t.Fatalf("reading: %v", err)
-	}
-
+// TestEveryVerdictIsKeptAsItLands covers record. It exists because a -limit sweep is only worth
+// stopping if what it finished is on disk the moment it finished: the bench sends a verdict only
+// once it is final, so record must write it straight away, whatever kind of build decided it.
+func TestEveryVerdictIsKeptAsItLands(t *testing.T) {
+	_, mutants := subjectModule(t)
 	prints := map[string]ledger.Fingerprint{"subject": "one"}
-	settled := settle(enumeration.Mutants, kept{book: ledger.Detached(), prints: prints})
-	settled.markShared(root)
+	book := bookWith(t, prints, nil, nil)
+	settled := settle(mutants, kept{book: book, prints: prints})
 
-	rapid.Check(t, func(t *rapid.T) {
-		subset := rapid.SliceOfDistinct(rapid.SampledFrom(enumeration.Mutants), sharedKeyOf).Draw(t, "subset")
-		layout := schema.Lay(sources, subset)
-		for _, chunk := range layout.Chunks {
-			for _, member := range chunk.Members {
-				if !settled.shared[sharedKeyOf(subset[member])] {
-					t.Fatalf("%s shares a build when laid out with %d others, but is not held", subset[member], len(subset)-1)
-				}
-			}
+	for _, defect := range mutants {
+		settled.record(mutant.Result{Mutant: defect, Outcome: mutant.Killed})
+	}
+
+	reopened, err := ledger.Open(book.Path(), prints)
+	if err != nil {
+		t.Fatalf("reopening: %v", err)
+	}
+	for _, defect := range mutants {
+		if _, ok := reopened.Verdict("one", defect); !ok {
+			t.Errorf("%s was recorded and is not on disk", defect)
 		}
-	})
+	}
+	if len(mutants) == 0 {
+		t.Fatal("the fixture must hold defects")
+	}
 }

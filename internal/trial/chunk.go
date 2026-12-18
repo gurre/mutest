@@ -102,6 +102,10 @@ type guardFacts struct {
 
 // layChunks takes the pending trials a chunk can carry out of the standalone path, and adds to it
 // the sample of chunk members that is also tried standalone to confirm the chunk.
+//
+// The confirming trials go first. A package's shared verdicts are held until its confirmations have
+// landed, and the standalone path keeps each package's trials in the order given, so behind the
+// package's other standalone trials they would hold its verdicts back until near the end.
 func (b *Bench) layChunks(pending []assignment, guards map[string]guardFacts) ([]*chunkWork, []assignment) {
 	if b.chunkRunner == nil || len(pending) == 0 {
 		return nil, pending
@@ -110,6 +114,7 @@ func (b *Bench) layChunks(pending []assignment, guards map[string]guardFacts) ([
 	order, grouped := groupAssignments(pending)
 	var chunks []*chunkWork
 	standalone := make([]assignment, 0, len(pending))
+	var confirming []assignment
 
 	modulePath, err := coverage.ModulePath(b.source)
 	if err != nil {
@@ -173,13 +178,13 @@ func (b *Bench) layChunks(pending []assignment, guards map[string]guardFacts) ([
 			for position := 0; position < len(work.members); position += confirmEvery {
 				sampled := work.members[position]
 				sampled.confirming = true
-				standalone = append(standalone, sampled)
+				confirming = append(confirming, sampled)
 			}
 			chunks = append(chunks, work)
 		}
 	}
 
-	return chunks, standalone
+	return chunks, append(confirming, standalone...)
 }
 
 // packageSources reads every Go file in a package's directory, keyed by module-relative slash path.
@@ -208,7 +213,8 @@ func packageSources(root, packageDir string) (map[string][]byte, error) {
 
 // dispatch runs jobs across the module copies until every job, including those the jobs themselves
 // queue, has finished. Once ctx is done, jobs still queued are taken and dropped rather than run.
-func (b *Bench) dispatch(ctx context.Context, initial []job, record func(settledTrial)) {
+// record is handed the queue as well as each finished trial, so a verdict can send more work.
+func (b *Bench) dispatch(ctx context.Context, initial []job, record func(settledTrial, func(job))) {
 	queue := newJobQueue()
 	for _, next := range initial {
 		queue.push(next)
@@ -235,12 +241,12 @@ func (b *Bench) dispatch(ctx context.Context, initial []job, record func(settled
 					switch typed := next.(type) {
 					case batchJob:
 						for _, finished := range b.tryBatch(ctx, moduleDir, typed) {
-							record(finished)
+							record(finished, queue.push)
 						}
 					case buildJob:
 						b.buildChunks(ctx, moduleDir, typed, queue.push)
 					case memberJob:
-						record(b.runMember(ctx, moduleDir, typed.chunk, typed.position))
+						record(b.runMember(ctx, moduleDir, typed.chunk, typed.position), queue.push)
 					}
 					b.gate.RUnlock()
 				}
@@ -506,51 +512,157 @@ func (b *Bench) runMember(ctx context.Context, moduleDir string, work *chunkWork
 	return settledTrial{index: member.index, result: result}
 }
 
-// reconcile compares each confirmed chunk member with its standalone trial. A disagreement means a
-// chunk of that package stood for something other than its defects, so the standalone verdict is
-// kept, and every other chunk verdict of the package is returned to be tried again on its own. It
-// also returns the indices whose result it replaced, so the caller can say so.
+// packageChecks holds the verdicts of shared builds until each package can be checked.
+//
+// A package is checked once every member of its chunks and every confirming trial of them has
+// landed, because a confirmation and the member it confirms finish in no particular order. Until
+// then its members' verdicts are written into the results but sent nowhere. Checking a package at a
+// time, rather than the whole sweep at the end, is what lets a sweep stopped by -limit keep the
+// packages it finished: a verdict only becomes final, and visible, once nothing can overturn it.
+type packageChecks struct {
+	mu sync.Mutex
+	// chunks are each package's chunks, and outstanding the member runs and confirming trials of
+	// that package still to land.
+	chunks      map[string][]*chunkWork
+	outstanding map[string]int
+	// provisional are the chunk members whose verdict has not been sent, and retrying those of them
+	// sent back to be tried on their own, whose next verdict is final.
+	provisional   map[int]bool
+	retrying      map[int]bool
+	confirmations map[int]mutant.Result
+}
+
+// newPackageChecks counts, for each package, what has to land before it can be checked: one
+// verdict per chunk member, however it is reached, and one per confirming trial in pending.
+func newPackageChecks(chunks []*chunkWork, pending []assignment) *packageChecks {
+	checks := &packageChecks{
+		chunks:        map[string][]*chunkWork{},
+		outstanding:   map[string]int{},
+		provisional:   map[int]bool{},
+		retrying:      map[int]bool{},
+		confirmations: map[int]mutant.Result{},
+	}
+	for _, work := range chunks {
+		checks.chunks[work.packageDir] = append(checks.chunks[work.packageDir], work)
+		checks.outstanding[work.packageDir] += len(work.members)
+		for _, member := range work.members {
+			checks.provisional[member.index] = true
+		}
+	}
+	for _, next := range pending {
+		if next.confirming {
+			checks.outstanding[next.mutant.Site.Package]++
+		}
+	}
+
+	return checks
+}
+
+// land takes one finished trial. It returns the verdicts that are now final, to be sent on, and the
+// members that must be tried again on their own because their package's check failed.
+func (c *packageChecks) land(b *Bench, finished settledTrial, results []mutant.Result) ([]mutant.Result, []assignment) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	index, result := finished.index, finished.result
+	pkg := result.Mutant.Site.Package
+
+	switch {
+	case finished.confirming:
+		c.confirmations[index] = result
+	case c.retrying[index]:
+		delete(c.retrying, index)
+		delete(c.provisional, index)
+		results[index] = result
+
+		return []mutant.Result{result}, nil
+	case c.provisional[index]:
+		results[index] = result
+	default:
+		results[index] = result
+
+		return []mutant.Result{result}, nil
+	}
+
+	c.outstanding[pkg]--
+	switch {
+	case c.outstanding[pkg] > 0:
+		return nil, nil
+	case c.outstanding[pkg] < 0:
+		panic(fmt.Sprintf("%s had more shared-build verdicts land than it was given", pkg))
+	}
+
+	return c.check(b, pkg, results)
+}
+
+// check compares each confirmed member of a package's chunks with its standalone trial. A
+// disagreement means a chunk of that package stood for something other than its defects, so the
+// standalone verdict is kept, and every other member of the package's chunks is sent back to be
+// tried on its own.
 //
 // A chunk that fell back is left out: its members were all tried standalone already, and comparing
 // one of them with a second standalone trial of itself would read a flaky test as a broken chunk.
-func (b *Bench) reconcile(chunks []*chunkWork, confirmations map[int]mutant.Result, results []mutant.Result) ([]assignment, []int) {
-	fellBack := map[int]bool{}
-	for _, work := range chunks {
+func (c *packageChecks) check(b *Bench, pkg string, results []mutant.Result) ([]mutant.Result, []assignment) {
+	distrusted := false
+	for _, work := range c.chunks[pkg] {
 		if work.fellBack.Load() {
-			for _, member := range work.members {
-				fellBack[member.index] = true
-			}
-		}
-	}
-
-	distrusted := map[string]bool{}
-	var corrected []int
-	for _, index := range slices.Sorted(maps.Keys(confirmations)) {
-		standalone := confirmations[index]
-		if fellBack[index] || results[index].Outcome == standalone.Outcome {
-			continue
-		}
-
-		fmt.Fprintf(b.notes, "  %s was %s in a shared build and %s on its own; every shared verdict in %s is tried again on its own, and this is a bug worth reporting\n",
-			standalone.Mutant, results[index].Outcome, standalone.Outcome, standalone.Mutant.Site.Package)
-		results[index] = standalone
-		corrected = append(corrected, index)
-		distrusted[standalone.Mutant.Site.Package] = true
-	}
-
-	var again []assignment
-	for _, work := range chunks {
-		if !distrusted[work.packageDir] || work.fellBack.Load() {
 			continue
 		}
 		for _, member := range work.members {
-			if _, confirmed := confirmations[member.index]; !confirmed {
-				again = append(again, member)
+			standalone, confirmed := c.confirmations[member.index]
+			if !confirmed || results[member.index].Outcome == standalone.Outcome {
+				continue
 			}
+			fmt.Fprintf(b.notes, "  %s was %s in a shared build and %s on its own; every shared verdict in %s is tried again on its own, and this is a bug worth reporting\n",
+				standalone.Mutant, results[member.index].Outcome, standalone.Outcome, pkg)
+			results[member.index] = standalone
+			distrusted = true
 		}
 	}
 
-	return again, corrected
+	var final []mutant.Result
+	var again []assignment
+	for _, work := range c.chunks[pkg] {
+		for _, member := range work.members {
+			_, confirmed := c.confirmations[member.index]
+			if distrusted && !confirmed && !work.fellBack.Load() {
+				c.retrying[member.index] = true
+				again = append(again, member)
+
+				continue
+			}
+			delete(c.provisional, member.index)
+			final = append(final, results[member.index])
+		}
+	}
+
+	return final, again
+}
+
+// abandon marks every verdict that was never checked, so an interrupted sweep reports it as not
+// established rather than as a finding.
+func (c *packageChecks) abandon(mutants []mutant.Mutant, results []mutant.Result) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for index := range c.provisional {
+		detail := "the sweep ended before this defect's shared build was checked against a build of its own"
+		if c.retrying[index] {
+			detail = "the sweep ended before this defect was tried again on its own"
+		}
+		results[index] = mutant.Result{Mutant: mutants[index], Outcome: mutant.Errored, Detail: detail}
+	}
+}
+
+// finished asserts that a sweep that ran to the end checked every package. A verdict left
+// provisional here would be reported without ever having been sent on or checked.
+func (c *packageChecks) finished() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if len(c.provisional) > 0 {
+		panic(fmt.Sprintf("a sweep finished with %d shared-build verdicts never checked", len(c.provisional)))
+	}
 }
 
 // BuildChunk compiles several packages' test binaries with one `go test -c`, into outputDir.

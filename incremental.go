@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,7 +15,6 @@ import (
 	"github.com/gurre/mutest/internal/dependency"
 	"github.com/gurre/mutest/internal/ledger"
 	"github.com/gurre/mutest/internal/mutant"
-	"github.com/gurre/mutest/internal/schema"
 	"github.com/gurre/mutest/internal/scorecard"
 	"github.com/gurre/mutest/internal/trial"
 )
@@ -38,13 +36,6 @@ type settlement struct {
 	accepted []mutant.Result
 	reused   []mutant.Result
 	pending  []mutant.Mutant
-
-	// shared are the pending defects that may share a build, whose verdicts are held until the
-	// sweep finishes; markShared fills it before the bench runs and nothing writes it after.
-	shared map[sharedKey]bool
-	// held are those verdicts, the latest for each defect.
-	held    map[sharedKey]mutant.Result
-	holding sync.Mutex
 
 	// refused says once that a verdict could not be kept, rather than once per verdict.
 	refused sync.Once
@@ -136,8 +127,6 @@ func settle(mutants []mutant.Mutant, known kept) *settlement {
 		accepted:     []mutant.Result{},
 		reused:       []mutant.Result{},
 		pending:      []mutant.Mutant{},
-		shared:       map[sharedKey]bool{},
-		held:         map[sharedKey]mutant.Result{},
 	}
 	book, prints := known.book, known.prints
 	byPackage := map[string][]mutant.Mutant{}
@@ -201,57 +190,19 @@ func (s *settlement) say() {
 // record keeps a fresh verdict as it lands. A ledger that cannot be written is said once and the
 // sweep carries on: the verdicts are still reported, only the next sweep will try them again.
 //
-// A verdict for a defect that may have shared a build is held rather than written: the bench
-// checks those against builds of their own only once every trial has run, and sends its
-// corrections through here too. release writes them once the sweep has finished, so a sweep killed
-// outright leaves none of them on disk unchecked.
+// Every verdict is kept as it arrives, because the bench sends one only once it is final: a shared
+// build's verdicts reach here only after their package has been checked against builds of their
+// own, so a sweep killed outright leaves nothing on disk that a check could have overturned.
 func (s *settlement) record(result mutant.Result) {
 	print, known := s.kept.prints[result.Mutant.Site.Package]
 	if !known {
 		return
 	}
-	if key := sharedKeyOf(result.Mutant); s.shared[key] {
-		s.holding.Lock()
-		s.held[key] = result
-		s.holding.Unlock()
-
-		return
-	}
-	s.keep(print, result)
-}
-
-func (s *settlement) keep(print ledger.Fingerprint, result mutant.Result) {
 	if err := s.kept.book.RecordVerdict(print, result); err != nil {
 		s.refused.Do(func() {
 			fmt.Fprintln(errOut, "mutest: verdicts will not be kept for the next sweep:", err)
 		})
 	}
-}
-
-// release writes the held verdicts of a sweep that finished, by which time the bench has checked
-// every shared build and corrected what disagreed. A sweep that stopped early writes none of them,
-// says so, and the next sweep tries them again.
-//
-// Gravestone: holding goes once the bench tells its observer which verdicts are provisional, or
-// sends a shared build's verdicts only once they are checked. Until then the shared set is
-// estimated from the schema, and never smaller than what the bench shares.
-func (s *settlement) release(fault error) {
-	s.holding.Lock()
-	defer s.holding.Unlock()
-
-	if fault != nil {
-		if len(s.held) > 0 {
-			fmt.Fprintf(errOut, "%d verdicts from shared builds were not checked before the sweep stopped; the next sweep tries them again\n", len(s.held))
-		}
-		clear(s.held)
-
-		return
-	}
-
-	for _, result := range s.held {
-		s.keep(s.kept.prints[result.Mutant.Site.Package], result)
-	}
-	clear(s.held)
 }
 
 // merge puts the accepted, the reused and the fresh together into one report, keeps the fresh
@@ -340,71 +291,6 @@ func (s *settlement) recheck(module string) {
 	}
 }
 
-// sharedKey names a defect by its site, operator and replacement.
-type sharedKey struct {
-	site        mutant.Site
-	operator    string
-	replacement string
-}
-
-func sharedKeyOf(defect mutant.Mutant) sharedKey {
-	return sharedKey{site: defect.Site, operator: defect.Operator, replacement: defect.Replacement}
-}
-
-// markShared works out which pending defects may share a build.
-//
-// Which ones the bench shares is the bench's to decide, after filters of its own, but every one is
-// a defect the schema lays into a chunk. The schema sets a defect apart for reasons of its own —
-// not in a condition, in a constant — and, depending on its neighbours, for sitting inside another
-// defect's condition; so each defect is laid out alone, where no neighbour can set it apart, and
-// the set is never smaller than the bench's whatever subset it lays. A package whose sources cannot
-// be read counts as shared throughout: holding a verdict costs a trial, keeping one unchecked could
-// cost a verdict.
-func (s *settlement) markShared(module string) {
-	sources := map[string]map[string][]byte{}
-	unreadable := map[string]bool{}
-
-	for _, candidate := range s.pending {
-		pkg := candidate.Site.Package
-		if _, read := sources[pkg]; !read && !unreadable[pkg] {
-			found, err := packageSourcesOf(module, pkg)
-			if err != nil {
-				unreadable[pkg] = true
-			} else {
-				sources[pkg] = found
-			}
-		}
-		if !unreadable[pkg] && len(schema.Lay(sources[pkg], []mutant.Mutant{candidate}).Standalone) == 1 {
-			continue
-		}
-		s.shared[sharedKeyOf(candidate)] = true
-	}
-}
-
-// packageSourcesOf reads every Go file in a package directory, keyed by module-relative slash path,
-// which is what the schema lays a package's defects out from.
-func packageSourcesOf(module, packageDir string) (map[string][]byte, error) {
-	directory := filepath.Join(module, filepath.FromSlash(packageDir))
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		return nil, err
-	}
-
-	sources := map[string][]byte{}
-	for _, entry := range entries {
-		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".go") {
-			continue
-		}
-		source, err := os.ReadFile(filepath.Join(directory, entry.Name())) //nolint:gosec // a file of the module being measured
-		if err != nil {
-			return nil, err
-		}
-		sources[path.Join(packageDir, entry.Name())] = source
-	}
-
-	return sources, nil
-}
-
 // tried is what a bench run over the pending defects produced.
 type tried struct {
 	// results are the fresh verdicts.
@@ -443,7 +329,6 @@ func tryPending(ctx context.Context, module string, options *settings, cache *bu
 
 	// After the copies exist and before anything is recorded: what the trials run is the copies.
 	settled.recheck(module)
-	settled.markShared(module)
 
 	progress := newProgress(started)
 
@@ -453,8 +338,5 @@ func tryPending(ctx context.Context, module string, options *settings, cache *bu
 		progress.report(done, total)
 	})
 
-	fault := bench.Fault()
-	settled.release(fault)
-
-	return tried{results: results, packages: packages, fault: fault}, nil
+	return tried{results: results, packages: packages, fault: bench.Fault()}, nil
 }

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -444,17 +445,19 @@ func checkRun(t *rapid.T, outer *testing.T, scenario runScenario) {
 		defer cancel()
 		tester.cancel = cancel
 
-		// The observer may be told about a mutant twice — a shared-build verdict, then the standalone
-		// one that replaced it — but never counts past the total, and the last thing it heard about each
-		// mutant is what the sweep returns.
+		// The observer is told about each mutant once, never counts past the total, and what it heard is
+		// what the sweep returns, interrupted or not: a shared build's verdict is sent only once its
+		// package is checked, so a chunk that lied is never heard, and one never checked is not heard
+		// at all and comes back errored. A scenario may hold the same mutant twice, so what was heard
+		// is kept per mutant as a list and compared as a multiset.
 		var observed struct {
 			sync.Mutex
 			done  map[int]bool
-			last  map[mutant.Mutant]mutant.Outcome
+			heard map[mutant.Mutant][]mutant.Outcome
 			wrong []string
 		}
 		observed.done = map[int]bool{}
-		observed.last = map[mutant.Mutant]mutant.Outcome{}
+		observed.heard = map[mutant.Mutant][]mutant.Outcome{}
 		results, summaries := bench.Run(ctx, scenario.mutants, func(done, total int, result mutant.Result) {
 			observed.Lock()
 			defer observed.Unlock()
@@ -462,7 +465,7 @@ func checkRun(t *rapid.T, outer *testing.T, scenario runScenario) {
 				observed.wrong = append(observed.wrong, fmt.Sprintf("observer told %d of %d", done, total))
 			}
 			observed.done[done] = true
-			observed.last[result.Mutant] = result.Outcome
+			observed.heard[result.Mutant] = append(observed.heard[result.Mutant], result.Outcome)
 		})
 
 		for _, violation := range scripted.violations {
@@ -527,11 +530,18 @@ func checkRun(t *rapid.T, outer *testing.T, scenario runScenario) {
 		if !interrupted && len(observed.done) != len(scenario.mutants) {
 			t.Fatalf("observer heard about %d of %d settled mutants", len(observed.done), len(scenario.mutants))
 		}
-		if !interrupted {
-			for _, result := range results {
-				if heard := observed.last[result.Mutant]; heard != result.Outcome {
-					t.Fatalf("the observer last heard %s for %v, but the sweep returned %s", heard, result.Mutant, result.Outcome)
+		returned := map[mutant.Mutant][]mutant.Outcome{}
+		for _, result := range results {
+			returned[result.Mutant] = append(returned[result.Mutant], result.Outcome)
+		}
+		for defect, heard := range observed.heard {
+			remaining := slices.Clone(returned[defect])
+			for _, outcome := range heard {
+				at := slices.Index(remaining, outcome)
+				if at < 0 {
+					t.Fatalf("the observer heard %v for %v, but the sweep returned %v", heard, defect, returned[defect])
 				}
+				remaining = slices.Delete(remaining, at, at+1)
 			}
 		}
 		// One standalone invocation per mutant at most, and two with chunks on: a sampled chunk member
@@ -561,6 +571,9 @@ func drawChunkScenario(t *rapid.T) runScenario {
 		chunked:     true,
 		chunkFault:  map[string]string{},
 		grouping:    nothingLinked,
+		// Zero never interrupts; otherwise the sweep stops after that many standalone trials, which
+		// can fall between a chunk's verdicts and the confirmations that check them.
+		cancelAt: rapid.IntRange(0, 6).Draw(t, "cancel at invocation"),
 	}
 
 	for _, name := range scenario.packages {

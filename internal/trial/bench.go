@@ -516,8 +516,10 @@ type Observer func(done, total int, result mutant.Result)
 // trial, which is both the honest answer and the reason a sweep is not twice as long as it needs
 // to be.
 //
-// observe, when not nil, is called once per settled mutant, whether or not a trial was run. It is
-// called from several goroutines, so it must be safe to call concurrently.
+// observe, when not nil, is called once per settled mutant, whether or not a trial was run, with
+// the result Run returns for it. A verdict from a shared build is sent only once its package's
+// shared builds have been checked against their confirming trials, so nothing observe is told is
+// later replaced. It is called from several goroutines, so it must be safe to call concurrently.
 //
 // Example:
 //
@@ -556,19 +558,6 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 
 		counter.Lock()
 		counter.done++
-		done := counter.done
-		counter.Unlock()
-
-		observe(done, len(mutants), result)
-	}
-	// resettled tells the observer about a result that replaces one it was already told, without
-	// counting it again: a journal keeps the later line, and progress does not pass the total.
-	resettled := func(result mutant.Result) {
-		if observe == nil {
-			return
-		}
-
-		counter.Lock()
 		done := counter.done
 		counter.Unlock()
 
@@ -646,21 +635,19 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 
 	chunks, pending := b.layChunks(pending, guards)
 
-	var confirmed struct {
-		sync.Mutex
-		results map[int]mutant.Result
-	}
-	confirmed.results = map[int]mutant.Result{}
-	record := func(finished settledTrial) {
-		if finished.confirming {
-			confirmed.Lock()
-			confirmed.results[finished.index] = finished.result
-			confirmed.Unlock()
-
-			return
+	// A shared build's verdict is held here until every member and confirming trial of its package
+	// has landed and the package is checked, and only then sent on. Whatever reads verdicts as they
+	// land — a journal, a ledger kept for the next sweep — therefore never sees one that a check
+	// could still overturn, and a sweep stopped part way keeps the packages it finished.
+	checks := newPackageChecks(chunks, pending)
+	record := func(finished settledTrial, enqueue func(job)) {
+		final, again := checks.land(b, finished, results)
+		for _, result := range final {
+			settled(result)
 		}
-		results[finished.index] = finished.result
-		settled(finished.result)
+		for _, batch := range b.batches(again) {
+			enqueue(batchJob(batch))
+		}
 	}
 
 	dispatched := make(chan struct{})
@@ -699,49 +686,16 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 	// no verdict — which would leave nothing for abandon to fill in and no fault for the caller to
 	// gate on, so a sweep stopped in its last minute would print a scorecard and exit zero. That is
 	// the worst kind of green: a number that looks like a pass because less of the work was done.
+	//
+	// A shared build's verdict that was never checked is not reported either: abandon only fills
+	// results nobody wrote, so those are marked first.
 	if ctx.Err() != nil {
+		checks.abandon(mutants, results)
 		b.interrupted(mutants, results)
 
 		return results, summaries
 	}
-
-	// Only after everything has run, because a confirmation and the chunk it confirms finish in no
-	// particular order. A package whose chunk disagreed with a standalone trial is tried again the
-	// standalone way; those results replace the chunk's without being announced a second time.
-	again, corrected := b.reconcile(chunks, confirmed.results, results)
-	for _, index := range corrected {
-		resettled(results[index])
-	}
-	if len(again) > 0 {
-		var jobs []job
-		for _, batch := range b.batches(again) {
-			jobs = append(jobs, batchJob(batch))
-		}
-
-		var redone sync.Map
-		b.dispatch(ctx, jobs, func(finished settledTrial) {
-			redone.Store(finished.index, true)
-			results[finished.index] = finished.result
-			resettled(finished.result)
-		})
-
-		// A verdict the sweep has already distrusted must not survive an interruption just because
-		// the retry never reached it: abandon only fills results nobody wrote, so these are marked
-		// here, the same way.
-		if ctx.Err() != nil {
-			for _, member := range again {
-				if _, ok := redone.Load(member.index); !ok {
-					results[member.index] = mutant.Result{
-						Mutant:  member.mutant,
-						Outcome: mutant.Errored,
-						Detail:  "the sweep ended before this defect was tried again on its own",
-					}
-					resettled(results[member.index])
-				}
-			}
-			b.interrupted(mutants, results)
-		}
-	}
+	checks.finished()
 
 	return results, summaries
 }
