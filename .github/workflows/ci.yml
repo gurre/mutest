@@ -106,7 +106,12 @@ jobs:
       #
       # The disk and cache bounds are not tuning. The defaults assume a developer's laptop and a
       # runner has far less free space than that, so without them the sweep refuses to start.
-      - run: go run . -results mutants.json -packages internal/mutant -jobs 2 -disk-floor 1GiB -cache-budget 2GiB
+      #
+      # internal/scratch because its defects include several that cannot compile — a write whose
+      # variable is then never read, two fields of different types exchanged — from more than one
+      # operator, so the step below does not hang on any single rule. internal/mutant used to serve,
+      # but every one of its non-compiling defects was a vet finding, and trials no longer run vet.
+      - run: go run . -results mutants.json -packages internal/scratch -jobs 2 -disk-floor 1GiB -cache-budget 2GiB
       - name: a mutant that does not compile is invalid, not caught
         # The one verdict the two toolchains disagree about, and the reason this job runs on the
         # floor at all. A build failure carries a structured field from 1.24 onward and only the go
