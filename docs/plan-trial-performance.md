@@ -364,7 +364,45 @@ Phase 4 ran before Phase 3 because shared builds cut both pains. Phase 3's helpe
 larger disk problem was the keep set, which classed everything present after the probes as
 dependency graph, so earlier sweeps' trial output was never evicted (28.8 GiB against a 10 GiB
 budget on the author's machine). It now keeps what the sweep read. Phase 4 (b) statement-level and
-(c) function-copy tiers are not built.
+(c) function-copy tiers were built later as one; see below.
+
+## Phase 4(c) as built: function copies, and shared builds checked package by package
+
+Replanned on 2026-12-18 after measuring this module: 2328 of 5618 defects (41%) still had a build of
+their own, at ~0.4 s and ~0.35 cpu-s each against ~0.03 s for a shared-build run, and 95% of them
+outside the root package sat in an ordinary function body. One mechanism replaced (b) and (c): a copy
+of the defect's function with the defect applied, and a switch at the top of the original that hands
+each call to the copy in force. It needs no type information and carries every operator. Copies carry
+a `//line :N:C` directive (without a column the compiler records no file name), so positions in panics
+and logs match a build of the defect alone. Still standalone: package-level code, a plain `init`, `_`,
+`//go:` directives, `recover`, `runtime.Caller*`, blank type parameters.
+
+Done first, because copies would have made it acute: the bench used to check shared builds against
+their confirming trials only after every trial, so the ledger held those verdicts until the sweep
+finished, and a `-limit` sweep kept none of them. A package is now checked once its last member and
+confirmation land, its verdicts are sent on only then, and confirmations lead the standalone queue.
+On `internal/scorecard`, a 10 s `-limit` sweep followed by a full one: HEAD dropped 170 shared
+verdicts and the next sweep tried everything again; now the next sweep reused 218 and tried 131.
+
+Measured by hand on this module (M4 Pro, Go 1.27.4, private cache, fresh ledger, one run each, load
+average 17–32 from other sessions, so wall clock is indicative only):
+
+| Package (defects) | CPU before → after | Wall before → after |
+|-------------------|--------------------|---------------------|
+| internal/mutant (44) | 14.6 s → 8.9 s (−39%) | 3.5 s → 2.0 s |
+| internal/coverage (148) | 28.5 s → 13.0 s (−54%) | 5.1 s → 2.3 s |
+| internal/scorecard (349) | 62.9 s → 20.1 s (−68%) | 11.1 s → 3.8 s |
+
+Verdicts against `-batch 1` (every defect alone): identical for mutant and coverage. Scorecard
+differed in 5, and two `-batch 1` runs differ from each other in 5–6 of the same kind, all decided
+by its rapid properties' random draws, so the difference is the suite's, not the copies'.
+
+Benchmark fixture (benchstat, 6 runs): one package −11% cpu-s/mutant, −25% trial
+invocations/mutant; sixteen packages unchanged, because the fixture's defects there are conditions.
+
+Copy budget per chunk, `internal/scorecard`, two runs each: 64 KiB ~26 cpu-s, 256 KiB ~22, 1 MiB
+~19, 4 MiB ~18. Set to 1 MiB: beyond it the gain is within noise, while compile memory per worker
+and the cost of a chunk that falls back keep growing.
 
 A review board (toolchain, soundness, concurrency, benchmarking) found one wrong-verdict bug in shared
 builds — one mutant number switched on defects in two linked packages — and several smaller ones;

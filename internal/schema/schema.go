@@ -31,7 +31,7 @@
 // Recursion and every other caller go through the original, so the defect is in force wherever the
 // function runs, as in a build of its own; the line directive keeps the positions a panic or a log
 // line reports where they were. A copy costs the function's size in source, so copies are dealt
-// into chunks of at most a few hundred kilobytes each.
+// into chunks of at most a megabyte of copies each.
 //
 // Everything else — a defect outside any function body, one in a plain init function, one in a
 // function carrying a //go: directive or reading its own call stack — is left standalone and tried
@@ -67,7 +67,7 @@ const Variable = "MUTEST_MUTANT"
 // for its first copy. Compiling a chunk costs time in proportion to its source, and a chunk that
 // fails to build or to reproduce the package's unmutated run sends every member to a build of its
 // own; both argue for smaller chunks, and each chunk's link and confirming trials for larger ones.
-const copyBudget = 256 << 10
+const copyBudget = 1 << 20
 
 // Selecting is the value of Variable that puts one member of a package's chunk in force, zero for
 // none.

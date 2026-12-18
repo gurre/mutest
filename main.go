@@ -385,18 +385,26 @@ defect, and only a package that checks cleanly as it stands can have a defect ca
 way. Anything less certain — cgo, a language version newer than this binary, a package that does not
 check as it stands — goes to a trial and is said once.
 
-Most defects sit inside a condition, and those of one package are compiled into a single test binary
-together, each switched on at run time by a number the binary reads from its environment. The binary
-is then run once per defect: one compile and one link for the package rather than one per defect,
-which is most of what a trial costs. Each condition is rewritten to evaluate exactly one version of
-itself, the defect's or the original, so a defect with a side effect still runs it once.
+The defects of one package that sit inside a function body are compiled into a few test binaries
+together, each switched on at run time by a number the binary reads from its environment. Each binary
+is then run once per defect: a compile and a link for a share of the package rather than one per
+defect, which is most of what a trial costs. A defect in a condition has the condition rewritten to
+evaluate exactly one version of itself, the defect's or the original, so a defect with a side effect
+still runs it once. Any other defect gets a copy of its function with the defect applied, and the
+original hands every call to the copy while that defect is switched on, so recursion and every other
+caller reach it as in a build of its own. A copy reports the original's file and line, but runs under
+another name, which a test matching stack frames by name can tell apart. A defect outside a function
+body, in a plain init, in a function with a //go: directive or in one that recovers panics or reads
+its own call stack gets a build of its own.
 
 Two checks stand between that and a wrong verdict. Before anything is read from such a binary it is
 run with nothing switched on, and must run the package's tests exactly as the unmutated run did; a
 test that counts allocations or reads a function's name can tell the rewrite is there, and its
-package goes back to one build per defect. And the first of every twenty defects is also tried in a
-build of its own: a disagreement keeps that verdict, tries every other defect of the package the
-same way, and is reported as a bug. -batch 1 turns sharing a build off.
+package goes back to one build per defect. And the first of every twenty defects, with the first copy
+in each binary, is also tried in a build of its own: a disagreement keeps that verdict, tries every
+other defect of the package the same way, and is reported as a bug. A package's verdicts from shared
+builds are reported, and kept for the next sweep, only once its checks have landed. -batch 1 turns
+sharing a build off.
 
 Vet is not run. go test reports a vet finding as a build failure, so a defect only vet objected to
 would be called invalid and dropped from the findings — and vet is a second type-check of every

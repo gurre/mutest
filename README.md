@@ -166,9 +166,9 @@ without limit. mutest therefore compiles into a build cache of its own rather th
 the unmutated dependency graph warm between sweeps, and holds the rest under `-cache-budget`.
 
 Most of a trial is compiling and linking rather than testing, so the defects of a package that sit
-inside a condition are compiled into one test binary and switched on one at a time. A sweep links
-each package a handful of times rather than once per defect; `mutest -why` says how the verdicts
-are checked against a build of each defect on its own.
+inside a function body are compiled into a few test binaries and switched on one at a time. A sweep
+links each package a handful of times rather than once per defect; `mutest -why` says what still
+gets a build of its own and how the verdicts are checked against a build of each defect on its own.
 
 `-jobs` is not what a sweep costs the machine: each worker is a whole go command, so the two
 multiply. Each worker's invocation is held to a share rather than all of it. `mutest -why`
