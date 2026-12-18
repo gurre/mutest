@@ -8,9 +8,9 @@
 // once and then runs the same binary once per mutant, with an environment variable naming which
 // one is in force.
 //
-// Only one shape of mutant is carried here: a defect inside a boolean expression in a function
-// body. The outermost boolean expression of the statement is rewritten to evaluate exactly one of
-// its versions — each mutant's, or the original — never two:
+// Two shapes of mutant are carried. A defect inside a boolean expression in a function body has the
+// outermost boolean expression of its statement rewritten to evaluate exactly one of its versions —
+// each mutant's, or the original — never two:
 //
 //	((mutestActive == 7 && (a <= b)) || (mutestActive == 8 && (a >= b)) ||
 //		((mutestActive < 7 || mutestActive > 8) && (a < b)))
@@ -18,9 +18,24 @@
 // Short-circuit evaluation runs exactly one side, so an operand with a side effect still runs once;
 // the comparison with the variable is an untyped boolean, so the whole stays assignable wherever
 // the original was, named boolean types included; and no type information is needed to write it.
-// Everything else — a defect outside a function body, one in a constant expression, one that is
-// not inside a boolean expression at all — is left standalone and tried the old way, in a build of
-// its own.
+//
+// Any other defect in the body of a function declared at the top of a file is carried by a copy
+// of that function with the defect applied, under a name nothing else uses, and a switch at the top
+// of the original that hands each call to the copy in force:
+//
+//	func Total(values []int) (sum int) { switch mutestActive { case 9: return mutestActiveCopy9(values) };
+//	...
+//	//line total.go:12:1
+//	func mutestActiveCopy9(values []int) (sum int) { ... the body with defect 9 applied ... }
+//
+// Recursion and every other caller go through the original, so the defect is in force wherever the
+// function runs, as in a build of its own; the line directive keeps the positions a panic or a log
+// line reports where they were. A copy costs the function's size in source, so copies are dealt
+// into chunks of at most a few hundred kilobytes each.
+//
+// Everything else — a defect outside any function body, one in a plain init function, one in a
+// function carrying a //go: directive or reading its own call stack — is left standalone and tried
+// the old way, in a build of its own.
 //
 // Only the standard library is imported.
 package schema
@@ -48,6 +63,12 @@ import (
 // credited to b's — a survivor reported as a kill.
 const Variable = "MUTEST_MUTANT"
 
+// copyBudget is how many bytes of function copies one chunk carries at most, beyond what it needs
+// for its first copy. Compiling a chunk costs time in proportion to its source, and a chunk that
+// fails to build or to reproduce the package's unmutated run sends every member to a build of its
+// own; both argue for smaller chunks, and each chunk's link and confirming trials for larger ones.
+const copyBudget = 256 << 10
+
 // Selecting is the value of Variable that puts one member of a package's chunk in force, zero for
 // none.
 //
@@ -66,6 +87,10 @@ type Chunk struct {
 	// Members are the mutants it carries, as indices into what Layout was given. Members[i] is in
 	// force when Variable is i+1.
 	Members []int
+	// Copies is how many of the members, counted from the end, are carried by a copy of their
+	// function rather than by a rewritten condition. The two are built differently, so a sample
+	// that confirms a chunk should hold one of each.
+	Copies int
 }
 
 // Layout is how a package's mutants are tried.
@@ -87,14 +112,20 @@ type Layout struct {
 //	layout := schema.Lay(sources, mutants)
 //	for _, chunk := range layout.Chunks { ... build chunk.Files once, run each member ... }
 func Lay(sources map[string][]byte, mutants []mutant.Mutant) Layout {
+	return lay(sources, mutants, copyBudget)
+}
+
+// parsedFile is one file of the package, parsed once.
+type parsedFile struct {
+	fileSet *token.FileSet
+	file    *ast.File
+}
+
+// lay is Lay with the copy budget as an argument, so a test can make chunks small.
+func lay(sources map[string][]byte, mutants []mutant.Mutant, budget int) Layout {
 	layout := Layout{}
 	selector, selectorFile := freeNames(sources)
 
-	// One parse per file; a file that does not parse carries nothing.
-	type parsedFile struct {
-		fileSet *token.FileSet
-		file    *ast.File
-	}
 	parsed := map[string]*parsedFile{}
 	packageName := ""
 	packageDir := "."
@@ -110,6 +141,19 @@ func Lay(sources map[string][]byte, mutants []mutant.Mutant) Layout {
 	}
 	var order []site
 	alternatives := map[site][]alternative{}
+	var copies []copied
+	// described holds one description per copied function, so every copy of it shares one dispatch.
+	described := map[*ast.FuncDecl]*function{}
+
+	// toCopy carries a mutant by a copy of its function if it can be, and leaves it standalone if not.
+	toCopy := func(index int, name string, entry *parsedFile) {
+		if carried, ok := copyOf(entry, name, sources[name], mutants[index], index, selector, described); ok {
+			copies = append(copies, carried)
+
+			return
+		}
+		layout.Standalone = append(layout.Standalone, index)
+	}
 
 	for index, candidate := range mutants {
 		name := path.Clean(candidate.Site.File)
@@ -140,7 +184,7 @@ func Lay(sources map[string][]byte, mutants []mutant.Mutant) Layout {
 
 		start, end, ok := enclosingCondition(entry.fileSet, entry.file, candidate.Site.Offset, candidate.Site.Length)
 		if !ok {
-			layout.Standalone = append(layout.Standalone, index)
+			toCopy(index, name, entry)
 
 			continue
 		}
@@ -165,7 +209,7 @@ func Lay(sources map[string][]byte, mutants []mutant.Mutant) Layout {
 	// Outermost within a statement does not mean disjoint across statements: a condition inside a
 	// function literal inside another condition is a statement of its own, and its wrap would sit
 	// inside the outer one. Splicing one inside the other corrupts both, so the contained site's
-	// mutants are tried standalone and the containing one keeps its wrap.
+	// mutants are carried by a copy of their function instead, and the containing one keeps its wrap.
 	var kept []site
 	for _, at := range order {
 		contained := false
@@ -178,7 +222,7 @@ func Lay(sources map[string][]byte, mutants []mutant.Mutant) Layout {
 		}
 		if contained {
 			for _, next := range alternatives[at] {
-				layout.Standalone = append(layout.Standalone, next.member)
+				toCopy(next.member, at.file, parsed[at.file])
 			}
 
 			continue
@@ -187,53 +231,88 @@ func Lay(sources map[string][]byte, mutants []mutant.Mutant) Layout {
 	}
 	order = kept
 	slices.Sort(layout.Standalone)
+	// Copies in the order their mutants were given, whichever way each came to be copied.
+	slices.SortFunc(copies, func(a, b copied) int { return a.member - b.member })
 
-	if len(order) == 0 {
+	if len(order) == 0 && len(copies) == 0 {
 		return layout
 	}
 
 	// Every wrap left is the outermost boolean expression of its statement and contains no other, so
-	// no two overlap and one chunk carries them all. Members are numbered wrap by wrap, so each wrap's are consecutive and
-	// its original is in force outside one range.
-	chunk := Chunk{Files: map[string][]byte{}}
-	wraps := map[string][]wrap{}
+	// no two overlap and the first chunk carries them all. Members are numbered wrap by wrap, so each
+	// wrap's are consecutive and its original is in force outside one range; copies are numbered
+	// after them.
+	first := newChunkBuilder()
 	for _, at := range order {
-		first := len(chunk.Members) + 1
+		low := len(first.chunk.Members) + 1
 		var text strings.Builder
 		text.WriteString("(")
 		for _, next := range alternatives[at] {
-			chunk.Members = append(chunk.Members, next.member)
-			fmt.Fprintf(&text, "(%s == %d && (%s)) || ", selector, len(chunk.Members), next.text)
+			first.chunk.Members = append(first.chunk.Members, next.member)
+			fmt.Fprintf(&text, "(%s == %d && (%s)) || ", selector, len(first.chunk.Members), next.text)
 		}
-		fmt.Fprintf(&text, "((%s < %d || %s > %d) && (%s)))", selector, first, selector, len(chunk.Members), sources[at.file][at.start:at.end])
-		wraps[at.file] = append(wraps[at.file], wrap{start: at.start, end: at.end, text: text.String()})
+		fmt.Fprintf(&text, "((%s < %d || %s > %d) && (%s)))", selector, low, selector, len(first.chunk.Members), sources[at.file][at.start:at.end])
+		first.edits[at.file] = append(first.edits[at.file], splice{start: at.start, end: at.end, text: text.String()})
 	}
 
-	for name, fileWraps := range wraps {
-		// Back to front, so each splice leaves the offsets of the ones still to come alone.
-		slices.SortFunc(fileWraps, func(a, b wrap) int { return b.start - a.start })
-		rewritten := slices.Clone(sources[name])
-		for _, next := range fileWraps {
-			rewritten = slices.Concat(rewritten[:next.start], []byte(next.text), rewritten[next.end:])
+	builders := []*chunkBuilder{first}
+	current, used := first, 0
+	for _, carried := range copies {
+		if current.chunk.Copies > 0 && used+len(carried.text) > budget {
+			current, used = newChunkBuilder(), 0
+			builders = append(builders, current)
 		}
-		chunk.Files[name] = rewritten
+		current.add(carried, selector)
+		used += len(carried.text)
 	}
-	chunk.Files[selectorFile(packageDir)] = selectorSource(packageName, packageDir, selector)
-	layout.Chunks = append(layout.Chunks, chunk)
+
+	for _, builder := range builders {
+		if len(builder.chunk.Members) == 0 {
+			continue
+		}
+		builder.finish(selector)
+		builder.chunk.Files[selectorFile(packageDir)] = selectorSource(packageName, packageDir, selector)
+		for name, edits := range builder.edits {
+			builder.chunk.Files[name] = spliced(sources[name], edits, builder.appended[name])
+		}
+		layout.Chunks = append(layout.Chunks, builder.chunk)
+	}
 
 	return layout
+}
+
+// splice is one edit a chunk makes to a file: the span [start, end) of the original replaced by
+// text. An empty span inserts.
+type splice struct {
+	start, end int
+	text       string
+}
+
+// spliced applies edits to source and appends tail. Edits never overlap; they are applied back to
+// front, so each leaves the offsets of the ones still to come alone, and an insertion at the start
+// of a replaced span lands before it.
+func spliced(source []byte, edits []splice, tail string) []byte {
+	ordered := slices.Clone(edits)
+	slices.SortFunc(ordered, func(a, b splice) int {
+		if a.start != b.start {
+			return b.start - a.start
+		}
+
+		return b.end - a.end
+	})
+
+	rewritten := slices.Clone(source)
+	for _, next := range ordered {
+		rewritten = slices.Concat(rewritten[:next.start], []byte(next.text), rewritten[next.end:])
+	}
+
+	return append(rewritten, tail...)
 }
 
 // alternative is one mutant's version of a wrapped expression.
 type alternative struct {
 	member int
 	text   string
-}
-
-// wrap is one expression a chunk rewrites: its span in the original file and what replaces it.
-type wrap struct {
-	start, end int
-	text       string
 }
 
 // selectorSource declares the variable every wrap compares against, read once at package

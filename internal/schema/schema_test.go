@@ -76,6 +76,14 @@ func drawFunction(t *rapid.T) string {
 func laidOut(t interface {
 	Fatalf(string, ...any)
 }, root, source string) ([]mutant.Mutant, Layout) {
+	return laidOutWithin(t, root, source, copyBudget)
+}
+
+// laidOutWithin is laidOut with a copy budget of the caller's choosing, so chunks can be made to
+// split.
+func laidOutWithin(t interface {
+	Fatalf(string, ...any)
+}, root, source string, budget int) ([]mutant.Mutant, Layout) {
 	directory := filepath.Join(root, "subject")
 	if err := os.MkdirAll(directory, 0o750); err != nil {
 		t.Fatalf("creating the package must succeed, got error: %v", err)
@@ -92,25 +100,37 @@ func laidOut(t interface {
 		t.Fatalf("enumerating must succeed, got error: %v", err)
 	}
 
-	return mutants, Lay(map[string][]byte{"subject/subject.go": []byte(source)}, mutants)
+	return mutants, lay(map[string][]byte{"subject/subject.go": []byte(source)}, mutants, budget)
 }
 
 // TestEveryMutantIsLaidOutExactlyOnce covers the bookkeeping: a mutant in no chunk and not
 // standalone is never tried and reads as nothing at all, and one in two places is tried twice and
-// reported twice. Members of one chunk must also have distinct, disjoint wraps, which shows up as
-// every member's identifier appearing in its chunk's source exactly as often as the encoding
-// writes it.
+// reported twice. Members of one chunk must also be switched on in exactly one place each — a wrap
+// of their own, or a case of their function's dispatch and a copy of their own — which shows up as
+// every member's number appearing in its chunk's source exactly as often as the encoding writes it.
 func TestEveryMutantIsLaidOutExactlyOnce(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		mutants, layout := laidOut(t, os.TempDir()+"/mutest-schema-"+strconv.Itoa(os.Getpid()), drawFunction(t))
+		budget := rapid.SampledFrom([]int{1, 400, copyBudget}).Draw(t, "copy budget")
+		mutants, layout := laidOutWithin(t, os.TempDir()+"/mutest-schema-"+strconv.Itoa(os.Getpid()), drawFunction(t), budget)
 
 		seen := map[int]int{}
 		for _, chunk := range layout.Chunks {
+			source := string(chunk.Files["subject/subject.go"])
+			wraps := len(chunk.Members) - chunk.Copies
 			for id, member := range chunk.Members {
 				seen[member]++
-				count := strings.Count(string(chunk.Files["subject/subject.go"]), fmt.Sprintf("mutestActive == %d &&", id+1))
-				if count != 1 {
-					t.Fatalf("member %d of a chunk is wrapped %d times, want once", id+1, count)
+				number := id + 1
+				if id < wraps {
+					if count := strings.Count(source, fmt.Sprintf("mutestActive == %d &&", number)); count != 1 {
+						t.Fatalf("member %d of a chunk is wrapped %d times, want once", number, count)
+					}
+
+					continue
+				}
+				cases := strings.Count(source, fmt.Sprintf("case %d: ", number))
+				copies := strings.Count(source, fmt.Sprintf("func mutestActiveCopy%d(", number))
+				if cases != 1 || copies != 1 {
+					t.Fatalf("member %d of a chunk has %d dispatch cases and %d copies, want one of each", number, cases, copies)
 				}
 			}
 			if _, ok := chunk.Files["subject/0_mutestActive.go"]; !ok {
@@ -153,7 +173,7 @@ func TestAChunkBehavesAsEachOfItsMutantsAndAsTheOriginal(t *testing.T) {
 	scratch := t.TempDir()
 	var program strings.Builder
 	var checks strings.Builder
-	cases, members := 0, 0
+	cases, members, copied := 0, 0, 0
 
 	rapid.Check(t, func(r *rapid.T) {
 		source := drawFunction(r)
@@ -184,6 +204,9 @@ func TestAChunkBehavesAsEachOfItsMutantsAndAsTheOriginal(t *testing.T) {
 
 			for id, member := range chunk.Members {
 				members++
+				if id >= len(chunk.Members)-chunk.Copies {
+					copied++
+				}
 				mutated, err := mutants[member].Apply([]byte(source))
 				if err != nil {
 					r.Fatalf("applying %s must succeed, got error: %v", mutants[member], err)
@@ -230,7 +253,10 @@ func TestAChunkBehavesAsEachOfItsMutantsAndAsTheOriginal(t *testing.T) {
 	if err := command.Run(); err != nil {
 		t.Fatalf("a chunk disagreed with the mutant or the original it stands for (%v):\n%s", err, firstLines(output.String(), 40))
 	}
-	t.Logf("%d generated functions, %d chunk members compared on 500 inputs each", cases, members)
+	t.Logf("%d generated functions, %d chunk members, %d of them copies, compared on 500 inputs each", cases, members, copied)
+	if copied == 0 {
+		t.Fatal("no chunk member was carried by a copy, so copies were not compared")
+	}
 }
 
 func firstLines(text string, count int) string {
@@ -242,35 +268,52 @@ func firstLines(text string, count int) string {
 	return strings.Join(lines, "\n")
 }
 
-// TestWhatNoChunkCanCarryIsLeftStandalone covers the boundary of what a wrap may touch. A defect
-// in a constant declaration cannot read a variable, one outside any function body cannot be
-// wrapped in an expression evaluated at the right moment, and one in a statement rather than a
-// boolean expression has no expression to wrap.
+// TestWhatNoChunkCanCarryIsLeftStandalone covers the boundary of what a chunk may carry. A defect
+// in a declaration outside any function body is evaluated once, at initialisation, where no switch
+// can reach it; a plain init function and one named _ cannot be called through a dispatch; a //go:
+// directive is about one function and would not follow its copy; a function that recovers a panic
+// or reads its own call stack sees one frame more under a copy. A statement and a comparison in an
+// ordinary function body are carried, the one by a copy and the other by a wrap.
 func TestWhatNoChunkCanCarryIsLeftStandalone(t *testing.T) {
-	source := "package subject\n\nconst limit = 3 < 4\n\nvar ready = 1 < 2\n\nfunc F(n int) int {\n\tn += 2\n\tif n > limit2 {\n\t\treturn 1\n\t}\n\n\treturn n\n}\n\nconst limit2 = 5\n"
+	source := "package subject\n\nimport \"runtime\"\n\nconst limit = 3 < 4\n\nvar ready = 1 < 2\n\n" +
+		"func F(n int) int {\n\tn += 2\n\tif n > limit2 {\n\t\treturn 1\n\t}\n\n\treturn n\n}\n\nconst limit2 = 5\n\n" +
+		"var count int\n\nfunc init() {\n\tcount = 7 + 8\n}\n\n" +
+		"//go:noinline\nfunc G(n int) int {\n\treturn n * 3\n}\n\n" +
+		"func H() (n int) {\n\tdefer func() { recover() }()\n\n\treturn 4 + 4\n}\n\n" +
+		"func I() int {\n\t_, _, line, _ := runtime.Caller(0)\n\n\treturn line - 9\n}\n\n" +
+		"func _() int {\n\treturn 6 - 1\n}\n"
 	at := func(text string) int { return strings.Index(source, text) }
+	defect := func(text string, within, length int, replacement string) mutant.Mutant {
+		return mutant.Mutant{Site: mutant.Site{Package: "subject", File: "subject/subject.go", Offset: at(text) + within, Length: length}, Replacement: replacement}
+	}
 	mutants := []mutant.Mutant{
-		{Site: mutant.Site{Package: "subject", File: "subject/subject.go", Offset: at("<"), Length: 1}, Replacement: "<="},
-		{Site: mutant.Site{Package: "subject", File: "subject/subject.go", Offset: at("1 < 2") + 2, Length: 1}, Replacement: "<="},
-		{Site: mutant.Site{Package: "subject", File: "subject/subject.go", Offset: at("+="), Length: 2}, Replacement: "-="},
-		{Site: mutant.Site{Package: "subject", File: "subject/subject.go", Offset: at(">"), Length: 1}, Replacement: ">="},
+		defect("3 < 4", 2, 1, "<="),
+		defect("1 < 2", 2, 1, "<="),
+		defect("7 + 8", 2, 1, "-"),
+		defect("n * 3", 2, 1, "/"),
+		defect("4 + 4", 2, 1, "-"),
+		defect("line - 9", 5, 1, "+"),
+		defect("6 - 1", 2, 1, "+"),
+		defect("+=", 0, 2, "-="),
+		defect("n > limit2", 2, 1, ">="),
 	}
 
 	layout := Lay(map[string][]byte{"subject/subject.go": []byte(source)}, mutants)
 
-	if !slices.Equal(layout.Standalone, []int{0, 1, 2}) {
-		t.Errorf("the constant, the package-level initialiser and the statement must stay standalone, got %v", layout.Standalone)
+	if !slices.Equal(layout.Standalone, []int{0, 1, 2, 3, 4, 5, 6}) {
+		t.Errorf("the constant, the initialisers, init, the directive, recover, runtime.Caller and _ must stay standalone, got %v", layout.Standalone)
 	}
-	if len(layout.Chunks) != 1 || !slices.Equal(layout.Chunks[0].Members, []int{3}) {
-		t.Errorf("the comparison in the function body must be carried, got %+v", layout.Chunks)
+	if len(layout.Chunks) != 1 || !slices.Equal(layout.Chunks[0].Members, []int{8, 7}) || layout.Chunks[0].Copies != 1 {
+		t.Errorf("the comparison must be wrapped and the statement copied, got %+v", layout.Chunks)
 	}
 }
 
-// TestAConditionInsideAnotherIsLeftStandalone covers wraps that would nest. A condition inside a
+// TestAConditionInsideAnotherIsCarriedByACopy covers wraps that would nest. A condition inside a
 // function literal inside another condition is a statement of its own, so both get a wrap and the
 // inner one sits inside the outer; splicing them corrupts the file and costs the package its chunk.
-// The contained one is tried standalone instead, and the containing one keeps its wrap.
-func TestAConditionInsideAnotherIsLeftStandalone(t *testing.T) {
+// The contained one is carried by a copy of its function instead, and the containing one keeps its
+// wrap.
+func TestAConditionInsideAnotherIsCarriedByACopy(t *testing.T) {
 	source := "package subject\n\nimport \"slices\"\n\nfunc F(xs []int) bool {\n\tif slices.IndexFunc(xs, func(x int) bool { return x > 2 }) >= 0 {\n\t\treturn true\n\t}\n\n\treturn false\n}\n"
 	at := func(text string) int { return strings.Index(source, text) }
 	mutants := []mutant.Mutant{
@@ -280,11 +323,11 @@ func TestAConditionInsideAnotherIsLeftStandalone(t *testing.T) {
 
 	layout := Lay(map[string][]byte{"subject/subject.go": []byte(source)}, mutants)
 
-	if !slices.Equal(layout.Standalone, []int{0}) {
-		t.Errorf("the condition inside the function literal must be standalone, got %v", layout.Standalone)
+	if len(layout.Standalone) != 0 {
+		t.Errorf("both conditions must be carried, got %v standalone", layout.Standalone)
 	}
-	if len(layout.Chunks) != 1 || !slices.Equal(layout.Chunks[0].Members, []int{1}) {
-		t.Fatalf("the containing condition must keep its wrap, got %d chunks", len(layout.Chunks))
+	if len(layout.Chunks) != 1 || !slices.Equal(layout.Chunks[0].Members, []int{1, 0}) || layout.Chunks[0].Copies != 1 {
+		t.Fatalf("the containing condition must keep its wrap and the contained one be copied, got %+v", layout.Chunks)
 	}
 	if _, err := parser.ParseFile(token.NewFileSet(), "subject.go", layout.Chunks[0].Files["subject/subject.go"], 0); err != nil {
 		t.Errorf("the chunk's file must still parse, got %v", err)

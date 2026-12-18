@@ -112,6 +112,63 @@ func TestOnlyWhatCertainlyCompilesSharesABuild(t *testing.T) {
 	}
 }
 
+// TestAChunkOfWrapsAndCopiesConfirmsOneOfEach covers the sample that checks a chunk. Wraps and
+// copies are written differently, so a chunk carrying both must have a copy confirmed as well as a
+// wrap, or a copy standing for something other than its defect would go unnoticed behind samples of
+// wraps alone. The confirmations also lead the standalone trials, because a package's shared
+// verdicts are held until they land.
+func TestAChunkOfWrapsAndCopiesConfirmsOneOfEach(t *testing.T) {
+	const source = "package subject\n\nfunc F(n int) bool {\n\tn++\n\tn += 2\n\n\treturn n > 1\n}\n\nvar limit = 3 + 4\n"
+	root := realModule(t, "subject", map[string]string{
+		"subject.go":      source,
+		"subject_test.go": "package subject\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) {}\n",
+	})
+	bench := &Bench{source: root, chunkRunner: &scriptedChunkRunner{}, notes: &bytes.Buffer{}}
+
+	// Four on the comparison, which are wrapped; three on the statements, which are copied; and one
+	// at package level, which neither can carry.
+	var pending []assignment
+	for _, defect := range []struct{ text, replacement string }{
+		{">", ">="}, {">", "<"}, {">", "<="}, {">", "=="},
+		{"++", "--"}, {"+=", "-="}, {"2", "3"},
+		{"3 + 4", "3 - 4"},
+	} {
+		pending = append(pending, assignment{
+			index:    len(pending),
+			compiles: true,
+			mutant: mutant.Mutant{
+				Site:        mutant.Site{Package: "subject", File: "subject/subject.go", Offset: strings.Index(source, defect.text), Length: len(defect.text)},
+				Operator:    "arithmetic",
+				Original:    defect.text,
+				Replacement: defect.replacement,
+			},
+		})
+	}
+
+	chunks, standalone := bench.layChunks(pending, map[string]guardFacts{})
+
+	if len(chunks) != 1 || len(chunks[0].members) != len(pending)-1 {
+		t.Fatalf("every defect in the function must share one chunk, got %d chunks", len(chunks))
+	}
+	var confirmed []int
+	for position, next := range standalone {
+		if next.confirming {
+			if position != len(confirmed) {
+				t.Errorf("a confirming trial must come before every other standalone trial, got one at %d", position)
+			}
+			confirmed = append(confirmed, next.index)
+		}
+	}
+	members := chunks[0].members
+	firstCopy := members[minimumChunk].index
+	if !slices.Equal(confirmed, []int{members[0].index, firstCopy}) {
+		t.Errorf("the first wrap and the first copy must be confirmed, got %v (members %v)", confirmed, members)
+	}
+	if last := standalone[len(standalone)-1]; last.confirming || last.index != len(pending)-1 {
+		t.Errorf("the package-level initialiser must stay standalone, got %+v", last)
+	}
+}
+
 // TestAPackageWhoseTestsLookPastTheirBinaryDoesNotShareABuild covers tests a shared build cannot
 // show a mutant to. The chunk's source is put back before any member runs, so a test that runs the
 // go command, parses its package or reads its own file sees the package unmutated, and a defect only

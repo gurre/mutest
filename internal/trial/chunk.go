@@ -175,7 +175,14 @@ func (b *Bench) layChunks(pending []assignment, guards map[string]guardFacts) ([
 			for _, index := range laid.Members {
 				work.members = append(work.members, group[index])
 			}
-			for position := 0; position < len(work.members); position += confirmEvery {
+			// Wraps come first and copies after, and the two are written differently, so a chunk
+			// holding both has its first copy confirmed too: a sample of wraps alone would not notice
+			// a copy that stood for something other than its defect.
+			firstCopy := len(work.members) - laid.Copies
+			for position := range work.members {
+				if position%confirmEvery != 0 && position != firstCopy {
+					continue
+				}
 				sampled := work.members[position]
 				sampled.confirming = true
 				confirming = append(confirming, sampled)
