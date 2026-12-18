@@ -32,11 +32,11 @@ func TestARealSweepOfTheFixtureReachesEveryVerdict(t *testing.T) {
 		outcome                      mutant.Outcome
 	}
 	expectations := []expectation{
-		{"Clamp", "negate-conditional", "<", mutant.Killed},
+		{"Clamp", "guard-never", "value < low", mutant.Killed},
 		{"Clamp", "conditional-boundary", ">", mutant.Survived},
 		{"Repeat", "argument-swap", "word, count", mutant.Invalid},
-		{"Unused", "negate-conditional", ">", mutant.Unreached},
-		{"Total", "arithmetic-assign", "+=", mutant.Killed},
+		{"Unused", "guard-never", "n > 10", mutant.Unreached},
+		{"Total", "arithmetic", "+=", mutant.Killed},
 	}
 
 	// The same expectations in both packages, so the two are batched into shared invocations and

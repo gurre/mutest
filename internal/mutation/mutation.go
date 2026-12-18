@@ -80,21 +80,21 @@ var binaryOperators = map[token.Token][]swap{
 
 // assignOperators maps a compound assignment to the defect worth putting in its place. The class
 // follows the operation rather than the assignment, so a report says the same thing about `x *= 2`
-// as about `x = x * 2`.
+// as about `x = x * 2`: both are arithmetic, and both need the same assertion.
 var assignOperators = map[token.Token]swap{
-	token.ADD_ASSIGN: {"arithmetic-assign", token.SUB_ASSIGN},
-	token.SUB_ASSIGN: {"arithmetic-assign", token.ADD_ASSIGN},
-	token.MUL_ASSIGN: {"arithmetic-assign", token.QUO_ASSIGN},
-	token.QUO_ASSIGN: {"arithmetic-assign", token.MUL_ASSIGN},
-	token.REM_ASSIGN: {"arithmetic-assign", token.MUL_ASSIGN},
+	token.ADD_ASSIGN: {"arithmetic", token.SUB_ASSIGN},
+	token.SUB_ASSIGN: {"arithmetic", token.ADD_ASSIGN},
+	token.MUL_ASSIGN: {"arithmetic", token.QUO_ASSIGN},
+	token.QUO_ASSIGN: {"arithmetic", token.MUL_ASSIGN},
+	token.REM_ASSIGN: {"arithmetic", token.MUL_ASSIGN},
 
-	token.AND_ASSIGN:     {"bitwise-assign", token.OR_ASSIGN},
-	token.OR_ASSIGN:      {"bitwise-assign", token.AND_ASSIGN},
-	token.XOR_ASSIGN:     {"bitwise-assign", token.OR_ASSIGN},
-	token.AND_NOT_ASSIGN: {"bitwise-assign", token.AND_ASSIGN},
+	token.AND_ASSIGN:     {"bitwise", token.OR_ASSIGN},
+	token.OR_ASSIGN:      {"bitwise", token.AND_ASSIGN},
+	token.XOR_ASSIGN:     {"bitwise", token.OR_ASSIGN},
+	token.AND_NOT_ASSIGN: {"bitwise", token.AND_ASSIGN},
 
-	token.SHL_ASSIGN: {"shift-assign", token.SHR_ASSIGN},
-	token.SHR_ASSIGN: {"shift-assign", token.SHL_ASSIGN},
+	token.SHL_ASSIGN: {"shift", token.SHR_ASSIGN},
+	token.SHR_ASSIGN: {"shift", token.SHL_ASSIGN},
 }
 
 // Packages walks a module and returns every directory holding a non-test Go file this
@@ -610,6 +610,9 @@ func mutateFile(fileSet *token.FileSet, file *ast.File, source []byte, packageDi
 				return true
 			}
 			for _, candidate := range binaryOperators[typed.Op] {
+				if candidate.operator == "negate-conditional" && isWholeGuard(parent, typed) {
+					continue
+				}
 				record(typed.OpPos, len(typed.Op.String()), candidate.operator, candidate.to.String())
 			}
 
@@ -690,7 +693,10 @@ func mutateFile(fileSet *token.FileSet, file *ast.File, source []byte, packageDi
 			// Running the call now instead of on the way out: an unlock that releases too early, a
 			// body closed before it is read, a cleanup that happens before the work it was meant to
 			// follow. The call still happens, so only a test that depends on the ordering notices.
-			record(typed.Defer, len(token.DEFER.String()), "remove-defer", "")
+			// Not an unlock: see releasesLock.
+			if !releasesLock(typed.Call) {
+				record(typed.Defer, len(token.DEFER.String()), "remove-defer", "")
+			}
 
 		case *ast.BranchStmt:
 			// A labelled jump names the construct it leaves, and a label is not valid on both
@@ -721,8 +727,9 @@ func mutateFile(fileSet *token.FileSet, file *ast.File, source []byte, packageDi
 
 		case *ast.UnaryExpr:
 			// Dropping a `!` inverts a guard without changing anything else on the line, which
-			// is the shape of the mistake it stands for.
-			if typed.Op == token.NOT {
+			// is the shape of the mistake it stands for. Not where it is the whole guard: see
+			// isWholeGuard.
+			if typed.Op == token.NOT && !isWholeGuard(parent, typed) {
 				record(typed.OpPos, len(token.NOT.String()), "remove-negation", " ")
 			}
 			// The same edit on a number: a refund that debits, an offset that moves the wrong way.
@@ -782,6 +789,15 @@ func mutateFile(fileSet *token.FileSet, file *ast.File, source []byte, packageDi
 			// through strconv into a different spelling, which reads in the report as a
 			// change nobody made.
 			if typed.Kind != token.INT || !isPlainDecimal(typed.Value) {
+				return true
+			}
+			// Not the value a constant is declared as. A test that names the constant reads the
+			// mutated value too and passes, so only a test that repeats the number can notice —
+			// which is the test nobody should write. Measured over three modules, these survived
+			// twice as often as integers anywhere else, and the survivors were timeouts, byte
+			// limits and retry counts. Where the constant is used, its value still meets every
+			// other operator.
+			if withinConst(ancestors) {
 				return true
 			}
 			value, err := strconv.Atoi(typed.Value)
@@ -1006,6 +1022,47 @@ func isBooleanLiteral(expr ast.Expr) bool {
 	identifier, ok := expr.(*ast.Ident)
 
 	return ok && (identifier.Name == "true" || identifier.Name == "false")
+}
+
+// isWholeGuard reports whether expr is the entire condition of an if statement, where inverting it
+// asks nothing guard-never and guard-always do not already ask.
+//
+// On one evaluation an inverted condition behaves exactly like one of the two forced guards: like
+// guard-never where the condition was true and like guard-always where it was false. So a test that
+// notices the inversion almost always notices a forced guard, and a guard nobody decides is already
+// reported by the forced pair. Measured over 6,457 mutants from three modules, 388 inversions sat in
+// this position and 2 of them survived while both forced guards were killed — so dropping them
+// spends about one trial in seventeen less for two findings. Inside `a && b`, in a return or in an
+// assignment the inversion is not subsumed, and it is still tried there.
+func isWholeGuard(parent ast.Node, expr ast.Expr) bool {
+	statement, ok := parent.(*ast.IfStmt)
+
+	return ok && statement.Cond == expr
+}
+
+// withinConst reports whether the end of path sits in a const declaration. The nearest declaration
+// decides: a constant expression cannot hold a function literal, so no var or func lies between a
+// literal and the const it belongs to.
+func withinConst(path []ast.Node) bool {
+	for index := len(path) - 1; index >= 0; index-- {
+		if declaration, ok := path[index].(*ast.GenDecl); ok {
+			return declaration.Tok == token.CONST
+		}
+	}
+
+	return false
+}
+
+// releasesLock reports whether a deferred call is the release of a mutex.
+//
+// Running an unlock early leaves the critical section unguarded, which only a second goroutine
+// arriving at the wrong moment can show, and a sweep does not run its trials under -race. Measured
+// on mutest's own ledgers, 16 of 19 early-cleanup mutants survived and nearly all were unlocks: a
+// survivor list of defects no ordinary test can kill.
+func releasesLock(call *ast.CallExpr) bool {
+	selector, ok := call.Fun.(*ast.SelectorExpr)
+
+	return ok && len(call.Args) == 0 && (selector.Sel.Name == "Unlock" || selector.Sel.Name == "RUnlock")
 }
 
 // withinLoop reports whether a loop encloses the end of path, without crossing out of the

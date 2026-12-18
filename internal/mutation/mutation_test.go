@@ -385,21 +385,22 @@ func TestACompoundAssignmentKeepsTheClassOfItsOperation(t *testing.T) {
 
 	classes := map[string]string{}
 	for _, candidate := range mutants {
-		if strings.HasSuffix(candidate.Operator, "-assign") {
+		if strings.HasSuffix(candidate.Original, "=") {
 			classes[candidate.Original] = candidate.Operator
 		}
 	}
 
 	// The report groups by operator to say which class of defect a package is blind to, so a shift
-	// filed under arithmetic would put two unrelated blindnesses on the same line.
-	if classes["*="] != "arithmetic-assign" {
-		t.Errorf("*= must be filed as arithmetic-assign, got %q", classes["*="])
+	// filed under arithmetic would put two unrelated blindnesses on the same line — and `x *= 2`
+	// filed apart from `x = x * 2` would split one blindness across two.
+	if classes["*="] != "arithmetic" {
+		t.Errorf("*= must be filed as arithmetic, got %q", classes["*="])
 	}
-	if classes["<<="] != "shift-assign" {
-		t.Errorf("<<= must be filed as shift-assign, got %q", classes["<<="])
+	if classes["<<="] != "shift" {
+		t.Errorf("<<= must be filed as shift, got %q", classes["<<="])
 	}
-	if classes["|="] != "bitwise-assign" {
-		t.Errorf("|= must be filed as bitwise-assign, got %q", classes["|="])
+	if classes["|="] != "bitwise" {
+		t.Errorf("|= must be filed as bitwise, got %q", classes["|="])
 	}
 }
 
@@ -771,13 +772,13 @@ func TestPrintingToStandardOutputIsNotDeletedButWritingToACallersWriterIs(t *tes
 }
 
 func TestADeferIsTriedAsAnImmediateCall(t *testing.T) {
-	mutants := generate(t, "package subject\n\nimport \"sync\"\n\nfunc f(mu *sync.Mutex) {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+	mutants := generate(t, "package subject\n\nimport \"io\"\n\nfunc f(body io.ReadCloser) ([]byte, error) {\n\tdefer body.Close()\n\n\treturn io.ReadAll(body)\n}\n")
 
 	immediate := operated(mutants, "remove-defer")
 
-	// An unlock that releases too early, a body closed before it is read, a cleanup that runs
-	// before the work it was meant to follow. The call still happens, so only a test that depends
-	// on the ordering notices — and dropping the keyword alone leaves source that still compiles.
+	// A body closed before it is read, a cleanup that runs before the work it was meant to follow.
+	// The call still happens, so only a test that depends on the ordering notices — and dropping
+	// the keyword alone leaves source that still compiles.
 	if len(immediate) != 1 {
 		t.Fatalf("a deferred call must produce one immediate mutant, got %d", len(immediate))
 	}
@@ -1411,5 +1412,82 @@ func TestTagsAreReadOnlyFromTheFormGoflagsAccepts(t *testing.T) {
 	}
 	if tags := tagsFromFlags(""); len(tags) != 0 {
 		t.Errorf("an empty GOFLAGS must yield no tags, got %v", tags)
+	}
+}
+
+// TestAnInversionOfAWholeGuardIsLeftToTheForcedGuards covers the narrowing of negate-conditional and
+// remove-negation. It exists because the forced pair already asks what an inversion of a whole guard
+// asks, and the trials spent asking twice were about one in seventeen of a sweep.
+func TestAnInversionOfAWholeGuardIsLeftToTheForcedGuards(t *testing.T) {
+	mutants := generate(t, "package subject\n\nfunc f(a, b int, ok bool) int {\n\tif a < b {\n\t\treturn 1\n\t}\n\tif !ok {\n\t\treturn 2\n\t}\n\n\treturn 3\n}\n")
+
+	if found := operated(mutants, "negate-conditional"); len(found) != 0 {
+		t.Errorf("a comparison that is the whole guard must be left to guard-never and guard-always, got %s", found[0])
+	}
+	if found := operated(mutants, "remove-negation"); len(found) != 0 {
+		t.Errorf("a negation that is the whole guard must be left to guard-never and guard-always, got %s", found[0])
+	}
+	// The boundary is not subsumed: forcing the guard never moves its edge.
+	if found := operated(mutants, "conditional-boundary"); len(found) != 1 {
+		t.Errorf("the boundary of a whole guard must still be tried once, got %d", len(found))
+	}
+	if found := operated(mutants, "guard-never"); len(found) != 2 {
+		t.Errorf("both guards must still be forced shut, got %d", len(found))
+	}
+}
+
+// TestAnInversionInsideAGuardIsStillTried covers the other side of the narrowing: inside `a && b`,
+// or outside an if, inverting one operand is a question no forced guard asks, and dropping it would
+// lose real findings.
+func TestAnInversionInsideAGuardIsStillTried(t *testing.T) {
+	mutants := generate(t, "package subject\n\nfunc f(a, b int, ok bool) bool {\n\tif a < b && !ok {\n\t\treturn true\n\t}\n\n\treturn a == b\n}\n")
+
+	negated := map[string]bool{}
+	for _, candidate := range operated(mutants, "negate-conditional") {
+		negated[candidate.Original] = true
+	}
+	if !negated["<"] || !negated["=="] {
+		t.Errorf("an operand of a guard and a returned comparison must still be inverted, got %v", negated)
+	}
+	if found := operated(mutants, "remove-negation"); len(found) != 1 {
+		t.Errorf("a negation inside a larger guard must still be dropped once, got %d", len(found))
+	}
+}
+
+// TestTheValueAConstantIsDeclaredAsIsLeftAlone covers the narrowing of integer-literal. A test that
+// names the constant reads the mutated value too, so only a test repeating the number could notice —
+// and the survivors of trying were timeouts and limits nobody should pin. The same number in a var or
+// in a function is still tried, because nothing re-reads it.
+func TestTheValueAConstantIsDeclaredAsIsLeftAlone(t *testing.T) {
+	mutants := generate(t, "package subject\n\nconst limit = 512\n\nconst (\n\tfirst = 3\n\tsecond\n)\n\nvar budget = 64\n\nfunc f(n int) int {\n\tconst local = 7\n\n\treturn n + 9 + local + budget\n}\n")
+
+	literals := map[string]bool{}
+	for _, candidate := range operated(mutants, "integer-literal") {
+		literals[candidate.Original] = true
+	}
+	for _, declared := range []string{"512", "3", "7"} {
+		if literals[declared] {
+			t.Errorf("the value of a constant must not be mutated, got a mutant of %s", declared)
+		}
+	}
+	for _, used := range []string{"64", "9"} {
+		if !literals[used] {
+			t.Errorf("an integer outside a constant declaration must still be mutated, missing %s in %v", used, literals)
+		}
+	}
+}
+
+// TestADeferredUnlockIsNotRunEarly covers the narrowing of remove-defer. An early unlock is only
+// visible to a second goroutine arriving at the wrong moment under -race, which a sweep does not run,
+// so its survivors are defects no ordinary test can kill. Any other deferred call is still tried.
+func TestADeferredUnlockIsNotRunEarly(t *testing.T) {
+	mutants := generate(t, "package subject\n\nimport \"sync\"\n\nfunc f(mu *sync.RWMutex, done func()) {\n\tmu.Lock()\n\tdefer mu.Unlock()\n\tmu.RLock()\n\tdefer mu.RUnlock()\n\tdefer done()\n}\n")
+
+	early := operated(mutants, "remove-defer")
+	if len(early) != 1 {
+		t.Fatalf("only the deferred call that is not an unlock may be run early, got %d mutants", len(early))
+	}
+	if !strings.Contains(early[0].Line, "done()") {
+		t.Errorf("the deferred call run early must be done(), got %s", early[0])
 	}
 }

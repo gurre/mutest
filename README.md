@@ -139,7 +139,7 @@ if n > max { //mutest:accept conditional-boundary callers clamp n to max before 
 }
 
 //mutest:accept integer-literal,arithmetic the provider's limit, which no test can observe
-const timeout = 30 * time.Second
+client := &http.Client{Timeout: 30 * time.Second}
 ```
 
 - The operators are the names `mutest -h` lists, separated by commas, with no wildcard: a blanket
@@ -184,7 +184,7 @@ floor is what still stops them. Give a sweep its own `-cache` if you routinely r
 
 ## Operators
 
-`mutest -h` lists them all. Three are narrower than their names suggest:
+`mutest -h` lists them all. Several are narrower than their names suggest:
 
 - **string-literal** empties a string only where it carries data — a declaration, an assignment,
   a comparison, a case, a return, a composite literal's value. An error text or a log line can be
@@ -198,6 +198,13 @@ floor is what still stops them. Give a sweep its own `-cache` if you routinely r
   a production failure no test notices. On a `json` tag `omitempty` decides whether a field is
   spelled out or left out, which no test has an opinion about. A module with no `dynamodbav` tags
   simply gets no mutants from this operator.
+- **negate-conditional** and **remove-negation** leave a comparison or `!` alone where it is the
+  whole condition of an `if`. Forcing that guard never and always asks the same question, and the
+  answers differed for 2 of 388 such sites measured.
+- **integer-literal** leaves the value a `const` is declared as alone. A test that names the constant
+  adapts to the change, so only a test that repeats the number could notice.
+- **remove-defer** never runs a deferred `Unlock` early: only a race shows that, and trials do not
+  run under `-race`.
 
 ## What it does not do
 

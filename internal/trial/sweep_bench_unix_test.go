@@ -437,14 +437,14 @@ func BenchmarkTrialPhases(b *testing.B) {
 	// so rewriting it moves none of the defect's offsets.
 	var defect mutant.Mutant
 	for _, candidate := range fixtureMutants(b, root, shape, 24) {
-		if candidate.Site.Func == "Clamp" && candidate.Operator == "negate-conditional" {
+		if candidate.Site.Func == "Clamp" && candidate.Operator == "guard-never" {
 			defect = candidate
 
 			break
 		}
 	}
 	if defect.Operator == "" {
-		b.Fatal("the fixture must hold a negate-conditional mutant in Clamp")
+		b.Fatal("the fixture must hold a guard-never mutant in Clamp")
 	}
 	apply := func() {
 		b.Helper()

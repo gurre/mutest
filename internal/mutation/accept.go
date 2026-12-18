@@ -36,8 +36,7 @@ const acceptPrefix = "//mutest:accept"
 //	if slices.Contains(mutation.Operators, name) { ... }
 var Operators = []string{
 	"conditional-boundary", "negate-conditional", "logical-connector",
-	"arithmetic", "arithmetic-assign", "bitwise", "bitwise-assign",
-	"shift", "shift-assign", "increment", "remove-negation", "loop-control",
+	"arithmetic", "bitwise", "shift", "increment", "remove-negation", "loop-control",
 	"guard-never", "guard-always", "error-swallow", "remove-statement", "remove-defer",
 	"struct-tag", "boolean-literal", "string-literal", "integer-literal", "float-literal",
 	"argument-swap", "context-detach", "append-nothing", "field-omit", "field-swap",
