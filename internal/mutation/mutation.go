@@ -523,11 +523,14 @@ func mutateFile(fileSet *token.FileSet, file *ast.File, source []byte, packageDi
 			}
 		}
 
+		// The call is kept behind a false && that never evaluates it, as forceGuard keeps a
+		// condition: where errors.Is is a file's only use of the errors package, dropping it
+		// would leave the import unused, and the mutant could never compile.
 		err, _, errOK := span(call.Args[0])
 		target, _, targetOK := span(call.Args[1])
-		_, length, callOK := span(call)
+		original, length, callOK := span(call)
 		if errOK && targetOK && callOK {
-			record(call.Pos(), length, "error-chain", "("+err+" == "+target+")")
+			record(call.Pos(), length, "error-chain", "("+err+" == "+target+" || false && "+original+")")
 		}
 	}
 

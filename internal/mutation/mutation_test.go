@@ -1,6 +1,7 @@
 package mutation
 
 import (
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
@@ -1661,7 +1662,7 @@ func TestAWrappedErrorIsTriedUnwrapped(t *testing.T) {
 	if len(chained) != 2 {
 		t.Fatalf("one %%w and one errors.Is must each produce one mutant, got %v", chained)
 	}
-	if chained[0].Original != "errors.Is(err, errGone)" || chained[0].Replacement != "(err == errGone)" {
+	if chained[0].Original != "errors.Is(err, errGone)" || !strings.HasPrefix(chained[0].Replacement, "(err == errGone ||") {
 		t.Errorf("errors.Is must be tried as a plain comparison, got %s", chained[0])
 	}
 	if chained[1].Original != "%w" || chained[1].Replacement != "%v" {
@@ -1885,5 +1886,42 @@ func TestOnlyAnErrAccessorIsSparedTheUnwrapping(t *testing.T) {
 
 	if found := operated(mutants, "error-chain"); len(found) != 2 {
 		t.Errorf("errors.Is on any call but a bare Err() must still be compared unwrapped, got %v", found)
+	}
+}
+
+// TestAComparisonUnwrappedStillCompilesWhereErrorsIsWasTheOnlyUse covers why error-chain keeps the
+// call it replaces behind a short circuit. A file whose only use of the errors package is one
+// errors.Is — a lock helper asking whether the lock was held — would be left importing errors for
+// nothing, and Go refuses to compile that, so every such mutant was invalid and its finding lost.
+func TestAComparisonUnwrappedStillCompilesWhereErrorsIsWasTheOnlyUse(t *testing.T) {
+	source := "package subject\n\nimport (\n\t\"errors\"\n\t\"syscall\"\n)\n\nfunc held(err error) bool {\n\treturn errors.Is(err, syscall.EWOULDBLOCK)\n}\n"
+	chained := operated(generate(t, source), "error-chain")
+	if len(chained) != 1 {
+		t.Fatalf("the errors.Is must produce one mutant, got %v", chained)
+	}
+
+	mutated, err := chained[0].Apply([]byte(source))
+	if err != nil {
+		t.Fatalf("applying the mutant must succeed, got error: %v", err)
+	}
+	fileSet := token.NewFileSet()
+	parsed, err := parser.ParseFile(fileSet, "subject.go", mutated, 0)
+	if err != nil {
+		t.Fatalf("the mutant must parse, got error: %v\n%s", err, mutated)
+	}
+	// The compiler's rule, checked on the syntax: an imported package must be referenced. A type
+	// check would need the standard library's source, which a -trimpath test binary cannot find.
+	referenced := false
+	ast.Inspect(parsed, func(node ast.Node) bool {
+		if selector, ok := node.(*ast.SelectorExpr); ok {
+			if receiver, ok := selector.X.(*ast.Ident); ok && receiver.Name == "errors" {
+				referenced = true
+			}
+		}
+
+		return true
+	})
+	if !referenced {
+		t.Errorf("the mutant must still use the errors import, or it cannot compile:\n%s", mutated)
 	}
 }
