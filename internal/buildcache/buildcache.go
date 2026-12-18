@@ -67,9 +67,12 @@ type Cache struct {
 	budget    int64
 	floor     int64
 	report    io.Writer
+	// opened is when this sweep took the cache. An entry not used since about then was left by an
+	// earlier sweep and is not part of this one's graph.
+	opened time.Time
 
-	// keep names the entries the unmutated build left behind, which is the only compiled output
-	// of a sweep that a later trial can reuse. Nothing in it is ever evicted.
+	// keep names the entries the unmutated build used, which is the only compiled output of a sweep
+	// that a later trial can reuse. Nothing in it is ever evicted.
 	//
 	// It is rebuilt at the start of every sweep and never carried between them. The store outlives
 	// a sweep, so a keep set that accumulated would protect archives of code that has since
@@ -143,6 +146,7 @@ func Open(options Options) (*Cache, error) {
 		budget:    options.Budget,
 		floor:     options.Floor,
 		report:    report,
+		opened:    time.Now(),
 		keep:      map[string]bool{},
 		evicted:   map[string]bool{},
 	}
@@ -159,6 +163,14 @@ func Open(options Options) (*Cache, error) {
 
 	return cache, nil
 }
+
+// refreshInterval is how stale the go command lets an entry's modification time get before a read
+// refreshes it: an hour, in cmd/go/internal/cache since the cache was introduced. An entry this
+// sweep used is therefore never older than this before the sweep began.
+const refreshInterval = time.Hour
+
+// clockSlack covers filesystems that store modification times coarsely.
+const clockSlack = time.Minute
 
 // lockFile is the name of the file whose lock says a sweep is using this cache. It sits inside the
 // cache directory and is never compiled output, so the scan that decides what to evict does not
@@ -235,10 +247,16 @@ func (c *Cache) Environment() []string {
 // Retain records what is worth keeping, and is called once, with every baseline probe finished and
 // no mutant applied.
 //
-// What is on disk at that moment is the unmutated build graph. A probe runs the same invocation a
-// trial runs, so it compiles every dependency a trial of that package will need — which makes the
-// snapshot a near-superset of everything the rest of the sweep can reuse, rather than merely the
-// oldest thing in the directory.
+// What the probes used is the unmutated build graph. A probe runs the same invocation a trial runs,
+// so it reads or compiles every dependency a trial of that package will need — which makes it a
+// near-superset of everything the rest of the sweep can reuse.
+//
+// Used, not merely present. The go command refreshes an entry's modification time whenever it
+// reads it, unless that was done within the hour, so after the probes every entry they touched is
+// no older than an hour before the sweep began. Anything older was left by an earlier sweep and not
+// needed by this one: almost always the archives of defects tried and restored long ago. Keeping
+// whatever was present instead protected every earlier sweep's trial output for ever, and a cache
+// measured at 28.8 GiB against a 10 GiB budget was the result.
 //
 // That distinction is the whole policy. Evicting oldest-first without it is precisely backwards:
 // the dependency graph is the oldest thing in there and the one-shot archives are the newest, so
@@ -259,17 +277,22 @@ func (c *Cache) Retain() {
 		return
 	}
 
+	used := c.opened.Add(-refreshInterval - clockSlack)
+	kept := int64(0)
 	c.keep = make(map[string]bool, len(entries))
 	for _, found := range entries {
-		c.keep[found.name] = true
+		if !found.modified.Before(used) {
+			c.keep[found.name] = true
+			kept += found.size
+		}
 	}
 	c.retained = true
 	c.evicted = map[string]bool{}
 
-	fmt.Fprintf(c.report, "build cache: %s of dependency graph kept, %s budget, at %s\n",
-		size(total), size(c.budget), c.directory)
+	fmt.Fprintf(c.report, "build cache: %s of dependency graph kept, %s left by earlier sweeps, %s budget, at %s\n",
+		size(kept), size(total-kept), size(c.budget), c.directory)
 
-	if c.budget > 0 && total > c.budget {
+	if c.budget > 0 && kept > c.budget {
 		c.warned = true
 		fmt.Fprintf(c.report, "mutest: the dependency graph alone is over the %s budget, so only what the trials compile can be evicted\n",
 			size(c.budget))

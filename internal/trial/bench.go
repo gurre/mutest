@@ -516,10 +516,18 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 	baselines := b.probeAll(ctx, order)
 
 	// Every package's tests have now been run unmutated and nothing is in flight, so what the go
-	// command has compiled is the unmutated build graph and nothing else. That is the moment the
-	// keep set means what it says.
+	// command has used is the unmutated build graph and nothing else. That is the moment the keep
+	// set means what it says — and, with nothing in flight, the one moment an eviction costs no
+	// pause, so whatever earlier sweeps left behind goes now rather than in the middle of this one.
 	if b.keeper != nil {
 		b.keeper.Retain()
+
+		if b.keeper.Due() {
+			if _, err := b.keeper.Trim(); err != nil {
+				b.stop(err)
+				b.halt()
+			}
+		}
 	}
 
 	var counter struct {

@@ -915,3 +915,63 @@ func TestTheCacheStillHasSomewhereToGoWithoutXDG(t *testing.T) {
 		t.Errorf("the cache must have an absolute home even with no XDG_CACHE_HOME, got %q", directory)
 	}
 }
+
+// TestWhatEarlierSweepsLeftAndThisOneDidNotUseIsNotKept covers the keep set's growth across sweeps.
+// It used to be everything present when the probes finished, so every earlier sweep's trial
+// output was classed as dependency graph and protected for ever, and the cache grew past any
+// budget — 28.8 GiB against 10 was measured. The go command refreshes an entry's time whenever it
+// reads one older than an hour, so an entry older than an hour before this sweep began was not
+// read by it, and is evictable.
+func TestWhatEarlierSweepsLeftAndThisOneDidNotUseIsNotKept(t *testing.T) {
+	used := digest(1, "d")
+	left := digest(2, "d")
+
+	directory := cacheLike(t,
+		cacheFile{name: used, size: 6 << 20, age: 10 * time.Minute},
+		cacheFile{name: left, size: 6 << 20, age: 3 * time.Hour},
+	)
+
+	cache, said := opened(t, directory, 8<<20)
+	cache.Retain()
+
+	if _, err := cache.Trim(); err != nil {
+		t.Fatalf("trimming: %v", err)
+	}
+
+	if present(t, directory, left) {
+		t.Error("an entry no sweep has read for hours must be evictable, not kept as dependency graph")
+	}
+	if !present(t, directory, used) {
+		t.Error("an entry this sweep read must be kept")
+	}
+	if !strings.Contains(said.String(), "left by earlier sweeps") {
+		t.Errorf("the sweep must say how much earlier sweeps left behind, got:\n%s", said.String())
+	}
+}
+
+// TestTheKeepBoundaryIsTheGoCommandsRefreshInterval pins the boundary from both sides. An entry
+// read within the hour before the sweep began is not refreshed by the go command, so it looks old
+// and must still be kept; one older than the hour and the slack was not read by this sweep at all.
+func TestTheKeepBoundaryIsTheGoCommandsRefreshInterval(t *testing.T) {
+	recent := digest(1, "d")
+	stale := digest(2, "d")
+
+	directory := cacheLike(t,
+		cacheFile{name: recent, size: 6 << 20, age: refreshInterval - time.Minute},
+		cacheFile{name: stale, size: 6 << 20, age: refreshInterval + clockSlack + time.Minute},
+	)
+
+	cache, _ := opened(t, directory, 1)
+	cache.Retain()
+
+	if _, err := cache.Trim(); err != nil {
+		t.Fatalf("trimming: %v", err)
+	}
+
+	if !present(t, directory, recent) {
+		t.Error("an entry read within the refresh interval may not have been refreshed, and must be kept")
+	}
+	if present(t, directory, stale) {
+		t.Error("an entry older than the refresh interval was not read by this sweep, and must be evictable")
+	}
+}

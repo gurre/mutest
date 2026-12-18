@@ -428,10 +428,12 @@ says otherwise, kept between sweeps because the unmutated dependency graph costs
 rebuild than to store. The go command's temporary directories go under -scratch,
 since a test killed on its deadline never removes its own.
 
--cache-budget bounds it, and evicts by what an entry is for rather than how old it is. What has
-been compiled when the unmutated runs finish is the dependency graph: the only part a later trial
-can reuse. That is kept and trial output is evicted, oldest first. Oldest-first alone would be
-backwards, because the reusable work is the oldest thing there and the garbage the newest.
+-cache-budget bounds it, and evicts by what an entry is for rather than how old it is. What the
+unmutated runs used is the dependency graph: the only part a later trial can reuse. That is kept
+and trial output is evicted, oldest first. Oldest-first alone would be backwards, because the
+reusable work is the oldest thing there and the garbage the newest. Used rather than present: the
+go command marks an entry each time it reads it, so what earlier sweeps left and this one never
+read is evicted too, before the first trial, while nothing is in flight to pause.
 
 Eviction pauses the sweep, briefly and rarely. The go command resolves a cached archive to a path
 and opens it much later in the same invocation, so a file removed in between is not a cache miss

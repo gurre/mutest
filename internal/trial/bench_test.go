@@ -2,6 +2,7 @@ package trial
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -853,5 +854,84 @@ func TestAMutantTheTypecheckerRejectsCostsNoInvocation(t *testing.T) {
 	}
 	if results[0].Outcome != mutant.Invalid || !strings.Contains(results[0].Detail, "stated") {
 		t.Errorf("a rejected mutant must be invalid with the reason, got %s %q", results[0].Outcome, results[0].Detail)
+	}
+}
+
+// orderingKeeper records the order of the calls a bench makes on it, and of the trials it sees.
+type orderingKeeper struct {
+	mu      sync.Mutex
+	calls   []string
+	due     bool
+	failure error
+}
+
+func (k *orderingKeeper) note(call string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	k.calls = append(k.calls, call)
+}
+
+func (k *orderingKeeper) Retain() { k.note("retain") }
+func (k *orderingKeeper) Due() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	return k.due
+}
+func (k *orderingKeeper) Trim() (int64, error) {
+	k.note("trim")
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.due = false
+
+	return 0, k.failure
+}
+
+// noteTester tells the keeper when a trial runs, so the order of the two can be read back.
+type noteTester struct{ keeper *orderingKeeper }
+
+func (n noteTester) Test(_ context.Context, _ string, packages []string) Reports {
+	n.keeper.note("trial")
+
+	reports := Reports{}
+	for _, name := range packages {
+		reports[name] = Report{Passed: true}
+	}
+
+	return reports
+}
+
+// TestWhatEarlierSweepsLeftIsEvictedBeforeTheFirstTrial covers when the cache is first brought under
+// its budget. Right after the keep set is recorded nothing is in flight, so an eviction costs no
+// pause; waiting for the housekeeper instead would stop every worker in the middle of the sweep for
+// the leftovers of earlier ones. A cache too full to go on stops the sweep there, before any trial.
+func TestWhatEarlierSweepsLeftIsEvictedBeforeTheFirstTrial(t *testing.T) {
+	for _, failure := range []error{nil, errors.New("the disk is full")} {
+		keeper := &orderingKeeper{due: true, failure: failure}
+		bench, err := NewBench(context.Background(), Options{
+			Source:  module(t, "package subject\n"),
+			Scratch: t.TempDir(),
+			Width:   1,
+			Tester:  noteTester{keeper: keeper},
+			Keeper:  keeper,
+		})
+		if err != nil {
+			t.Fatalf("preparing the bench must succeed, got error: %v", err)
+		}
+
+		bench.Run(context.Background(), []mutant.Mutant{aMutant()}, nil)
+		_ = bench.Close()
+
+		want := []string{"retain", "trim", "trial"}
+		if failure != nil {
+			want = []string{"retain", "trim"}
+		}
+		if !slices.Equal(keeper.calls, want) {
+			t.Errorf("with trim failing %v: calls were %v, want %v", failure != nil, keeper.calls, want)
+		}
+		if (bench.Fault() != nil) != (failure != nil) {
+			t.Errorf("a trim that failed must stop the sweep and one that did not must not, got fault %v", bench.Fault())
+		}
 	}
 }
