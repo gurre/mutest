@@ -400,6 +400,17 @@ indicative:
 | internal/coverage (148) | 28.5 s → 13.0 s (−54%) | 5.1 s → 2.3 s |
 | internal/scorecard (349) | 62.9 s → 20.1 s (−68%) | 11.1 s → 3.8 s |
 
+Repeated interleaved after the reviews, on the final code with the operator set of that day: the
+same build with copies switched off against with them on, three alternating pairs per package, fresh
+ledger each, load average 66–87 throughout (CPU user+sys, median and range):
+
+| Package | Without copies | With copies | Change of medians |
+|---------|----------------|-------------|-------------------|
+| internal/coverage | 23.0 s (22.4–23.3) | 13.3 s (12.3–13.4) | −42% |
+| internal/scorecard | 116 s (72–126) | 21 s (21–25) | −82% |
+
+Every pair moved the same way. The spread without copies is the load acting on more go commands.
+
 Verdicts against `-batch 1` (every defect alone): identical for mutant and coverage. Scorecard
 differed in 5 of 349; the build before copies and three repeated `-batch 1` runs differ from each
 other by 4–7 of the same kind, one pair of them flipping between survived and unreached in the
