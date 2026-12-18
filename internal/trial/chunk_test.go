@@ -552,3 +552,52 @@ func TestAHelperElsewhereThatReadsNamesTurnsCopiesOff(t *testing.T) {
 		}
 	}
 }
+
+// TestAPackageIsCheckedOnEveryConfirmationAndRetriedOnlyOnADisagreement covers the check that stands
+// between a shared build and a reported verdict. Every confirmed member is compared, not only the
+// first: the first copy of a chunk is confirmed after its wraps, and a copy that stands for
+// something other than its defect must be caught even when every wrap agrees. And a package whose
+// confirmations all agree costs nothing more, where one that disagrees has every unconfirmed member
+// tried again on its own, with nothing sent before the check.
+func TestAPackageIsCheckedOnEveryConfirmationAndRetriedOnlyOnADisagreement(t *testing.T) {
+	for _, disagrees := range []bool{false, true} {
+		work := &chunkWork{packageDir: "p"}
+		for index := range 5 {
+			work.members = append(work.members, assignment{index: index, mutant: mutant.Mutant{Site: mutant.Site{Package: "p", Offset: index}}})
+		}
+		confirming := []assignment{work.members[0], work.members[3]}
+		for position := range confirming {
+			confirming[position].confirming = true
+		}
+		checks := newPackageChecks([]*chunkWork{work}, confirming)
+		results := make([]mutant.Result, 5)
+
+		var last landing
+		for _, member := range work.members {
+			last = checks.land(settledTrial{index: member.index, result: mutant.Result{Mutant: member.mutant, Outcome: mutant.Killed}}, results, false)
+			if len(last.final) != 0 {
+				t.Fatalf("disagrees %v: a shared verdict was sent before its package was checked", disagrees)
+			}
+		}
+		last = checks.land(settledTrial{index: 0, confirming: true, result: mutant.Result{Mutant: work.members[0].mutant, Outcome: mutant.Killed}}, results, false)
+		if len(last.final) != 0 {
+			t.Fatalf("disagrees %v: verdicts were sent with a confirmation still to land", disagrees)
+		}
+		later := mutant.Killed
+		if disagrees {
+			later = mutant.Survived
+		}
+		last = checks.land(settledTrial{index: 3, confirming: true, result: mutant.Result{Mutant: work.members[3].mutant, Outcome: later}}, results, false)
+
+		var again []int
+		for _, member := range last.again {
+			again = append(again, member.index)
+		}
+		switch {
+		case !disagrees && (len(last.final) != 5 || len(again) != 0 || len(last.notes) != 0):
+			t.Errorf("agreeing confirmations must send all five and retry none, got %d sent, retries %v, notes %q", len(last.final), again, last.notes)
+		case disagrees && (!slices.Equal(again, []int{1, 2, 4}) || len(last.final) != 2 || results[3].Outcome != mutant.Survived || len(last.notes) != 1):
+			t.Errorf("a later disagreement must keep the confirmed verdicts and retry the rest, got %d sent, retries %v, member 3 %s, notes %q", len(last.final), again, results[3].Outcome, last.notes)
+		}
+	}
+}
