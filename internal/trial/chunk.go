@@ -154,6 +154,9 @@ func (b *Bench) layChunks(pending []assignment, guards map[string]guardFacts) ([
 		}
 
 		layout := schema.Lay(sources, mutants)
+		if layout.CopiesRefused != "" {
+			fmt.Fprintf(b.notes, "  %s reads function names off the call stack (%s), which a copy of a function would change, so only its conditions share a build\n", name, layout.CopiesRefused)
+		}
 		for _, index := range layout.Standalone {
 			standalone = append(standalone, group[index])
 		}
@@ -565,9 +568,19 @@ func newPackageChecks(chunks []*chunkWork, pending []assignment) *packageChecks 
 	return checks
 }
 
-// land takes one finished trial. It returns the verdicts that are now final, to be sent on, and the
-// members that must be tried again on their own because their package's check failed.
-func (c *packageChecks) land(b *Bench, finished settledTrial, results []mutant.Result) ([]mutant.Result, []assignment) {
+// landing is what one finished trial settled: verdicts now final, to be sent on; members to try
+// again on their own because their package's check failed; and notes to print. The notes are handed
+// back rather than written under the lock, so a slow or blocked writer never holds up the workers.
+type landing struct {
+	final []mutant.Result
+	again []assignment
+	notes []string
+}
+
+// land takes one finished trial. Once the sweep is stopping, nothing is checked: a trial killed by
+// the stop proves nothing, and comparing it with its shared build would report a disagreement that
+// is only the interruption. What was not checked stays provisional, for abandon to mark.
+func (c *packageChecks) land(finished settledTrial, results []mutant.Result, stopping bool) landing {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -578,28 +591,31 @@ func (c *packageChecks) land(b *Bench, finished settledTrial, results []mutant.R
 	case finished.confirming:
 		c.confirmations[index] = result
 	case c.retrying[index]:
+		if stopping {
+			return landing{}
+		}
 		delete(c.retrying, index)
 		delete(c.provisional, index)
 		results[index] = result
 
-		return []mutant.Result{result}, nil
+		return landing{final: []mutant.Result{result}}
 	case c.provisional[index]:
 		results[index] = result
 	default:
 		results[index] = result
 
-		return []mutant.Result{result}, nil
+		return landing{final: []mutant.Result{result}}
 	}
 
 	c.outstanding[pkg]--
 	switch {
-	case c.outstanding[pkg] > 0:
-		return nil, nil
+	case c.outstanding[pkg] > 0 || stopping:
+		return landing{}
 	case c.outstanding[pkg] < 0:
 		panic(fmt.Sprintf("%s had more shared-build verdicts land than it was given", pkg))
 	}
 
-	return c.check(b, pkg, results)
+	return c.check(pkg, results)
 }
 
 // check compares each confirmed member of a package's chunks with its standalone trial. A
@@ -609,7 +625,8 @@ func (c *packageChecks) land(b *Bench, finished settledTrial, results []mutant.R
 //
 // A chunk that fell back is left out: its members were all tried standalone already, and comparing
 // one of them with a second standalone trial of itself would read a flaky test as a broken chunk.
-func (c *packageChecks) check(b *Bench, pkg string, results []mutant.Result) ([]mutant.Result, []assignment) {
+func (c *packageChecks) check(pkg string, results []mutant.Result) landing {
+	var settled landing
 	distrusted := false
 	for _, work := range c.chunks[pkg] {
 		if work.fellBack.Load() {
@@ -620,30 +637,28 @@ func (c *packageChecks) check(b *Bench, pkg string, results []mutant.Result) ([]
 			if !confirmed || results[member.index].Outcome == standalone.Outcome {
 				continue
 			}
-			fmt.Fprintf(b.notes, "  %s was %s in a shared build and %s on its own; every shared verdict in %s is tried again on its own, and this is a bug worth reporting\n",
-				standalone.Mutant, results[member.index].Outcome, standalone.Outcome, pkg)
+			settled.notes = append(settled.notes, fmt.Sprintf("  %s was %s in a shared build and %s on its own; every shared verdict in %s is tried again on its own, and this is a bug worth reporting\n",
+				standalone.Mutant, results[member.index].Outcome, standalone.Outcome, pkg))
 			results[member.index] = standalone
 			distrusted = true
 		}
 	}
 
-	var final []mutant.Result
-	var again []assignment
 	for _, work := range c.chunks[pkg] {
 		for _, member := range work.members {
 			_, confirmed := c.confirmations[member.index]
 			if distrusted && !confirmed && !work.fellBack.Load() {
 				c.retrying[member.index] = true
-				again = append(again, member)
+				settled.again = append(settled.again, member)
 
 				continue
 			}
 			delete(c.provisional, member.index)
-			final = append(final, results[member.index])
+			settled.final = append(settled.final, results[member.index])
 		}
 	}
 
-	return final, again
+	return settled
 }
 
 // abandon marks every verdict that was never checked, so an interrupted sweep reports it as not

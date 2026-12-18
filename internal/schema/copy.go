@@ -1,8 +1,12 @@
 package schema
 
 import (
+	"bytes"
 	"go/ast"
 	"go/token"
+	"maps"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -64,7 +68,9 @@ func copyOf(entry *parsedFile, name string, source []byte, candidate mutant.Muta
 			return copied{}, false
 		}
 		from, to := tokens.Offset(declared.Pos()), tokens.Offset(declared.End())
-		position := tokens.Position(declared.Pos())
+		// Where the file itself puts it, not where a line directive already in it says: the copy's own
+		// directive names no file, so it inherits the real one only if its line and column are real too.
+		position := tokens.PositionFor(declared.Pos(), false)
 		if _, known := described[declared]; !known {
 			described[declared] = describe(declared, tokens, name, selector)
 		}
@@ -86,8 +92,9 @@ func copyOf(entry *parsedFile, name string, source []byte, candidate mutant.Muta
 // copyable reports whether a copy of a function behaves as the function would with the defect in
 // it. A plain init function and one named _ cannot be called, so nothing can hand a call to a copy;
 // a //go: directive is about that one function and would not follow its copy; and a function that
-// reads its own call stack or recovers a panic sees one frame more under a copy. A blank type
-// parameter cannot be named in the dispatch's instantiation.
+// marks itself a test helper or recovers a panic sees one frame more under a copy. Code that reads
+// the stack is judged for the whole package, by readsFunctionNames, since it need not be in the
+// copied function at all. A blank type parameter cannot be named in the dispatch's instantiation.
 func copyable(declared *ast.FuncDecl) bool {
 	if declared.Name.Name == "_" || (declared.Recv == nil && declared.Name.Name == "init") {
 		return false
@@ -117,7 +124,7 @@ func copyable(declared *ast.FuncDecl) bool {
 				introspects = true
 			}
 		case *ast.SelectorExpr:
-			if pkg, ok := typed.X.(*ast.Ident); ok && pkg.Name == "runtime" && strings.HasPrefix(typed.Sel.Name, "Caller") {
+			if typed.Sel.Name == "Helper" {
 				introspects = true
 			}
 		}
@@ -126,6 +133,26 @@ func copyable(declared *ast.FuncDecl) bool {
 	})
 
 	return !introspects
+}
+
+// readsFunctionNames says how a package's code or tests could see a function's name or its place on
+// the call stack, or "" when nothing does. A copy runs under a name of its own and one frame deeper,
+// so code that reads either — the copied function, a helper it calls, a test, a leak checker — can
+// tell a copy from the defect's own build. A test asserting a name would then kill every copied
+// defect its own build leaves alive, and nothing in the copied function's body would say so. Judged
+// by text over every file, test files included, which errs towards no copies: that costs speed, and
+// the other way costs verdicts.
+func readsFunctionNames(sources map[string][]byte) string {
+	signs := []string{"Caller(", "Callers(", "CallersFrames(", "FuncForPC(", ".Stack(", "PrintStack(", "goleak"}
+	for _, name := range slices.Sorted(maps.Keys(sources)) {
+		for _, sign := range signs {
+			if bytes.Contains(sources[name], []byte(sign)) {
+				return path.Base(name) + " mentions " + strings.TrimSuffix(strings.TrimPrefix(sign, "."), "(")
+			}
+		}
+	}
+
+	return ""
 }
 
 // describe works out how the dispatch at the top of a function passes a call on, naming the
@@ -166,9 +193,16 @@ func describe(declared *ast.FuncDecl, tokens *token.File, name, selector string)
 		described.receiver = nameField(declared.Recv.List[0], func() string { return selector + "Receiver" })[0]
 	}
 
+	// given counts the names handed out rather than the fields, since one field can hold several
+	// blank names, as in (_, _ int), and each needs a name of its own.
 	var arguments []string
+	given := 0
 	for _, field := range declared.Type.Params.List {
-		names := nameField(field, func() string { return selector + "Argument" + strconv.Itoa(len(arguments)) })
+		names := nameField(field, func() string {
+			given++
+
+			return selector + "Argument" + strconv.Itoa(given)
+		})
 		if _, variadic := field.Type.(*ast.Ellipsis); variadic {
 			names[len(names)-1] += "..."
 		}

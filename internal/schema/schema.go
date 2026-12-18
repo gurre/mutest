@@ -25,7 +25,7 @@
 //
 //	func Total(values []int) (sum int) { switch mutestActive { case 9: return mutestActiveCopy9(values) };
 //	...
-//	//line total.go:12:1
+//	//line :12:1
 //	func mutestActiveCopy9(values []int) (sum int) { ... the body with defect 9 applied ... }
 //
 // Recursion and every other caller go through the original, so the defect is in force wherever the
@@ -98,6 +98,9 @@ type Layout struct {
 	Chunks []Chunk
 	// Standalone are the mutants no chunk could carry, as indices into what Layout was given.
 	Standalone []int
+	// CopiesRefused says why no defect of the package was carried by a copy of its function, or is
+	// empty when copies were allowed.
+	CopiesRefused string
 }
 
 // Lay plans one package's mutants into chunks.
@@ -123,7 +126,7 @@ type parsedFile struct {
 
 // lay is Lay with the copy budget as an argument, so a test can make chunks small.
 func lay(sources map[string][]byte, mutants []mutant.Mutant, budget int) Layout {
-	layout := Layout{}
+	layout := Layout{CopiesRefused: readsFunctionNames(sources)}
 	selector, selectorFile := freeNames(sources)
 
 	parsed := map[string]*parsedFile{}
@@ -147,6 +150,11 @@ func lay(sources map[string][]byte, mutants []mutant.Mutant, budget int) Layout 
 
 	// toCopy carries a mutant by a copy of its function if it can be, and leaves it standalone if not.
 	toCopy := func(index int, name string, entry *parsedFile) {
+		if layout.CopiesRefused != "" {
+			layout.Standalone = append(layout.Standalone, index)
+
+			return
+		}
 		if carried, ok := copyOf(entry, name, sources[name], mutants[index], index, selector, described); ok {
 			copies = append(copies, carried)
 

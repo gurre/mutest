@@ -100,6 +100,10 @@ func Pad(string, int) string {
 	return "x"
 }
 
+func Both(_, _ int) int {
+	return 101 + 2
+}
+
 func Make(k int) Counter {
 	return Counter{n: k, log: []string{"made"}}
 }

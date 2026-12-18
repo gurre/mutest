@@ -641,11 +641,14 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 	// could still overturn, and a sweep stopped part way keeps the packages it finished.
 	checks := newPackageChecks(chunks, pending)
 	record := func(finished settledTrial, enqueue func(job)) {
-		final, again := checks.land(b, finished, results)
-		for _, result := range final {
+		landed := checks.land(finished, results, ctx.Err() != nil)
+		for _, note := range landed.notes {
+			fmt.Fprint(b.notes, note)
+		}
+		for _, result := range landed.final {
 			settled(result)
 		}
-		for _, batch := range b.batches(again) {
+		for _, batch := range b.batches(landed.again) {
 			enqueue(batchJob(batch))
 		}
 	}

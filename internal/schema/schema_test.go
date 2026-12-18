@@ -272,16 +272,17 @@ func firstLines(text string, count int) string {
 // in a declaration outside any function body is evaluated once, at initialisation, where no switch
 // can reach it; a plain init function and one named _ cannot be called through a dispatch; a //go:
 // directive is about one function and would not follow its copy; a function that recovers a panic
-// or reads its own call stack sees one frame more under a copy. A statement and a comparison in an
+// or marks itself a test helper sees one frame more under a copy. Reading names off the stack anywhere
+// in a package is TestAPackageThatReadsFunctionNamesGetsNoCopies. A statement and a comparison in an
 // ordinary function body are carried, the one by a copy and the other by a wrap.
 func TestWhatNoChunkCanCarryIsLeftStandalone(t *testing.T) {
-	source := "package subject\n\nimport \"runtime\"\n\nconst limit = 3 < 4\n\nvar ready = 1 < 2\n\n" +
+	source := "package subject\n\nconst limit = 3 < 4\n\nvar ready = 1 < 2\n\n" +
 		"func F(n int) int {\n\tn += 2\n\tif n > limit2 {\n\t\treturn 1\n\t}\n\n\treturn n\n}\n\nconst limit2 = 5\n\n" +
 		"var count int\n\nfunc init() {\n\tcount = 7 + 8\n}\n\n" +
 		"//go:noinline\nfunc G(n int) int {\n\treturn n * 3\n}\n\n" +
 		"func H() (n int) {\n\tdefer func() { recover() }()\n\n\treturn 4 + 4\n}\n\n" +
-		"func I() int {\n\t_, _, line, _ := runtime.Caller(0)\n\n\treturn line - 9\n}\n\n" +
-		"func _() int {\n\treturn 6 - 1\n}\n"
+		"func _() int {\n\treturn 6 - 1\n}\n\n" +
+		"func K(t interface{ Helper() }) int {\n\tt.Helper()\n\n\treturn 9 / 3\n}\n"
 	at := func(text string) int { return strings.Index(source, text) }
 	defect := func(text string, within, length int, replacement string) mutant.Mutant {
 		return mutant.Mutant{Site: mutant.Site{Package: "subject", File: "subject/subject.go", Offset: at(text) + within, Length: length}, Replacement: replacement}
@@ -292,18 +293,18 @@ func TestWhatNoChunkCanCarryIsLeftStandalone(t *testing.T) {
 		defect("7 + 8", 2, 1, "-"),
 		defect("n * 3", 2, 1, "/"),
 		defect("4 + 4", 2, 1, "-"),
-		defect("line - 9", 5, 1, "+"),
 		defect("6 - 1", 2, 1, "+"),
 		defect("+=", 0, 2, "-="),
 		defect("n > limit2", 2, 1, ">="),
+		defect("9 / 3", 2, 1, "*"),
 	}
 
 	layout := Lay(map[string][]byte{"subject/subject.go": []byte(source)}, mutants)
 
-	if !slices.Equal(layout.Standalone, []int{0, 1, 2, 3, 4, 5, 6}) {
-		t.Errorf("the constant, the initialisers, init, the directive, recover, runtime.Caller and _ must stay standalone, got %v", layout.Standalone)
+	if !slices.Equal(layout.Standalone, []int{0, 1, 2, 3, 4, 5, 8}) {
+		t.Errorf("the constant, the initialisers, init, the directive, recover, _ and a test helper must stay standalone, got %v", layout.Standalone)
 	}
-	if len(layout.Chunks) != 1 || !slices.Equal(layout.Chunks[0].Members, []int{8, 7}) || layout.Chunks[0].Copies != 1 {
+	if len(layout.Chunks) != 1 || !slices.Equal(layout.Chunks[0].Members, []int{7, 6}) || layout.Chunks[0].Copies != 1 {
 		t.Errorf("the comparison must be wrapped and the statement copied, got %+v", layout.Chunks)
 	}
 }
@@ -331,5 +332,39 @@ func TestAConditionInsideAnotherIsCarriedByACopy(t *testing.T) {
 	}
 	if _, err := parser.ParseFile(token.NewFileSet(), "subject.go", layout.Chunks[0].Files["subject/subject.go"], 0); err != nil {
 		t.Errorf("the chunk's file must still parse, got %v", err)
+	}
+}
+
+// TestAPackageThatReadsFunctionNamesGetsNoCopies covers what a copy cannot hide: its own name. A
+// copy runs as mutestActiveCopyN, so code that reads a function's name from the call stack — in the
+// mutated function, in a helper it calls, or in a test — sees a different name with any copy in
+// force, and a test asserting that name kills every copied defect that its own build would leave
+// alive. Nothing in the function's own body says so, so the whole package is judged, test files
+// included, and its defects are carried by wraps or tried on their own.
+func TestAPackageThatReadsFunctionNamesGetsNoCopies(t *testing.T) {
+	const source = "package subject\n\nimport \"runtime\"\n\nfunc where() string {\n\tpc, _, _, _ := runtime.Caller(1)\n\n\treturn runtime.FuncForPC(pc).Name()\n}\n\nfunc Foo(x int) (string, int) {\n\ts := where()\n\n\treturn s, x * 1\n}\n"
+	const plain = "package subject\n\nfunc Foo(x int) (string, int) {\n\treturn \"\", x * 1\n}\n"
+	defect := func(source string) []mutant.Mutant {
+		return []mutant.Mutant{{Site: mutant.Site{Package: "subject", File: "subject/subject.go", Offset: strings.Index(source, "x * 1") + 2, Length: 1}, Replacement: "/"}}
+	}
+	cases := []struct {
+		name    string
+		sources map[string][]byte
+	}{
+		{"a callee reads its caller's name", map[string][]byte{"subject/subject.go": []byte(source)}},
+		{"a test reads a stack", map[string][]byte{"subject/subject.go": []byte(plain), "subject/subject_test.go": []byte("package subject\n\nimport \"runtime/debug\"\n\nvar trace = debug.Stack()\n")}},
+	}
+	for _, next := range cases {
+		laid := Lay(next.sources, defect(string(next.sources["subject/subject.go"])))
+		if len(laid.Chunks) != 0 || !slices.Equal(laid.Standalone, []int{0}) {
+			t.Errorf("%s: the defect must get a build of its own, got %d chunks and standalone %v", next.name, len(laid.Chunks), laid.Standalone)
+		}
+		if laid.CopiesRefused == "" {
+			t.Errorf("%s: the layout must say why the package gets no copies", next.name)
+		}
+	}
+
+	if laid := Lay(map[string][]byte{"subject/subject.go": []byte(plain)}, defect(plain)); len(laid.Chunks) != 1 || laid.CopiesRefused != "" {
+		t.Errorf("a package reading no names must still be copied, got %d chunks, refused %q", len(laid.Chunks), laid.CopiesRefused)
 	}
 }
