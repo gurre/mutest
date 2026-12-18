@@ -3,6 +3,7 @@ package ledger
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -27,7 +28,8 @@ var moduleFiles = map[string]string{
 	"alpha/testdata/fixture.go":    "package fixture\n",
 	"alpha/static/page.html":       "<p>hello</p>\n",
 	"alpha/nested/nested.go":       "package nested\n",
-	"alpha/.cache/noise":           "changes every run\n",
+	"alpha/.git/noise":             "changes every commit\n",
+	"alpha/_assets/logo.svg":       "<svg/>\n",
 	"beta/beta.go":                 "package beta\n",
 	"beta/testdata/golden/out.txt": "golden\n",
 	"gamma/gamma.go":               "package gamma\n",
@@ -80,7 +82,8 @@ func TestAnEditInvalidatesExactlyThePackagesWhoseTestBinaryHoldsIt(t *testing.T)
 		"alpha/testdata/fixture.go":    {"alpha"},
 		"alpha/static/page.html":       {"alpha"},
 		"alpha/nested/nested.go":       {"alpha/nested"},
-		"alpha/.cache/noise":           {},
+		"alpha/.git/noise":             {},
+		"alpha/_assets/logo.svg":       {"alpha"},
 		"beta/beta.go":                 {"alpha", "beta"},
 		"beta/testdata/golden/out.txt": {"alpha", "beta"},
 		"gamma/gamma.go":               {"gamma"},
@@ -192,5 +195,90 @@ func TestTheHarnessIsIdentifiedByItsBytes(t *testing.T) {
 	}
 	if len(first) != 64 || first != second {
 		t.Errorf("want one stable sha256 hex digest, got %q and %q", first, second)
+	}
+}
+
+// TestWhatTheBuildReadsFromOutsideTheModuleIsFound covers OutsideSources. It exists because a local
+// replacement or a workspace module is compiled into the test binary like any package of the
+// module, and an edit there that went unseen would reuse a kill about code that changed.
+func TestWhatTheBuildReadsFromOutsideTheModuleIsFound(t *testing.T) {
+	root := t.TempDir()
+	module := filepath.Join(root, "main")
+	for name, body := range map[string]string{
+		"main/go.mod":             "module example\n\ngo 1.23\n\nreplace example.com/near => ../near // a comment\n\nreplace (\n\texample.com/far v1.0.0 => /abs/far\n\texample.com/remote => example.com/fork v1.2.0\n)\n",
+		"main/vendor/modules.txt": "# vendored\n",
+		"go.work":                 "go 1.23\n\nuse (\n\t./main\n\t./sibling\n)\n\nuse ./other\n",
+	} {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatalf("creating %s: %v", name, err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatalf("writing %s: %v", name, err)
+		}
+	}
+
+	found, err := OutsideSources(module, []string{"GOWORK=" + filepath.Join(root, "go.work"), "GOFLAGS=-mod=mod"})
+	if err != nil {
+		t.Fatalf("finding outside sources: %v", err)
+	}
+
+	want := []string{
+		"/abs/far",
+		filepath.Join(root, "go.work"),
+		filepath.Join(root, "near"),
+		filepath.Join(root, "other"),
+		filepath.Join(root, "sibling"),
+		filepath.Join(module, "vendor"),
+	}
+	slices.Sort(want)
+	if !slices.Equal(found, want) {
+		t.Errorf("want\n%v\ngot\n%v", want, found)
+	}
+}
+
+// TestAnEditOutsideTheModuleThatTheBuildReadsChangesEveryFingerprint covers hashing Settings.Outside.
+// It exists because finding a replacement directory is worth nothing if an edit inside it, however
+// deep, leaves the fingerprints alone.
+func TestAnEditOutsideTheModuleThatTheBuildReadsChangesEveryFingerprint(t *testing.T) {
+	root := t.TempDir()
+	writeModule(t, root)
+	outside := filepath.Join(t.TempDir(), "near")
+	deep := filepath.Join(outside, "pkg", "inner")
+	if err := os.MkdirAll(deep, 0o750); err != nil {
+		t.Fatalf("creating the replacement: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(deep, "inner.go"), []byte("package inner\n"), 0o600); err != nil {
+		t.Fatalf("writing the replacement: %v", err)
+	}
+
+	settings := Settings{Harness: "h", Toolchain: "go", Outside: []string{outside}}
+	before := fingerprintsOf(t, root, settings)
+	if err := os.WriteFile(filepath.Join(deep, "inner.go"), []byte("package inner\n\nconst X = 1\n"), 0o600); err != nil {
+		t.Fatalf("editing the replacement: %v", err)
+	}
+	after := fingerprintsOf(t, root, settings)
+
+	for pkg := range fixtureClosures {
+		if before[pkg] == after[pkg] {
+			t.Errorf("an edit inside a replacement directory left %s's fingerprint alone", pkg)
+		}
+	}
+}
+
+// TestAModeChangeChangesTheFingerprint covers file modes. It exists because a script in testdata
+// that is no longer executable changes what its test does without a byte of it changing.
+func TestAModeChangeChangesTheFingerprint(t *testing.T) {
+	root := t.TempDir()
+	writeModule(t, root)
+
+	before := fingerprintsOf(t, root, Settings{})
+	if err := os.Chmod(filepath.Join(root, "beta", "testdata", "golden", "out.txt"), 0o700); err != nil {
+		t.Fatalf("changing the mode: %v", err)
+	}
+	after := fingerprintsOf(t, root, Settings{})
+
+	if before["beta"] == after["beta"] {
+		t.Error("making a testdata file executable left beta's fingerprint alone")
 	}
 }

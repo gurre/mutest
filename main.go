@@ -489,15 +489,20 @@ those is a suite that would not notice the ordering going wrong.
 
 A sweep picks up where the last one stopped. Every verdict is kept as it lands, under a
 fingerprint of everything that decided it: this mutest build, the go command and its settings,
--budget and -against, go.mod and go.sum, and every file in every package of the module the defect's
-test binary links, testdata included. A later sweep reuses a verdict only while that fingerprint is
-unchanged, so an edit re-tries exactly the packages whose test binary it is in, and a sweep cut short
-by -limit or an interrupt goes on with the defects it never reached. A kept kill that no longer
-held would be a survivor nobody sees, so anything doubtful is tried again: errored and unmeasured
-results are never kept, nor is a package whose baseline was not clean. What the fingerprint cannot
-see is a test that reads a file outside its package, the environment, the network or the clock; a
-verdict that depends on one is reused as it was. The verdicts live beside the build cache, one file
-per module, and every sweep prints the path: delete it to start over.
+-budget and -against, go.mod, go.sum and the workspace, the vendor directory and every local
+directory a replace or use points at, and every file — its bytes and its mode — in every package of
+the module the defect's test binary links, testdata and hidden directories included. A later sweep
+reuses a verdict only while that fingerprint is unchanged, so an edit re-tries exactly the packages
+whose test binary it is in, and a sweep cut short by -limit or an interrupt goes on with the defects
+it never reached. A kept kill that no longer held would be a survivor nobody sees, so anything
+doubtful is tried again: errored and unmeasured results are never kept, nor is a package whose
+baseline was not clean, nor a package that changed while the sweep was starting, nor — when a sweep
+stops early — a verdict from a shared build it had not yet checked against a build of its own. What
+the fingerprint cannot see is a test that reads a file outside its package, the environment, the
+network or the clock; a verdict that depends on one is reused as it was. The verdicts live under
+the user's cache directory, in mutest/verdicts whatever -cache says, one file per module, and every
+sweep prints the path: delete it to start over. A sweep that cannot open it says so and tries
+everything.
 
 A defect no test should be asked to notice is accepted in the source, beside the code it is about:
 
@@ -611,7 +616,7 @@ func run() error {
 		return err
 	}
 
-	mutants, err := enumerate(module, targets)
+	mutants, err := enumerate(module, targets, files)
 	if err != nil {
 		return err
 	}
@@ -689,11 +694,7 @@ func run() error {
 	}
 	defer cache.Close()
 
-	book, prints, err := openLedger(module, targets, &options, cache.Environment())
-	if err != nil {
-		return err
-	}
-	settled := settle(mutants, book, prints)
+	settled := settle(mutants, openLedger(module, targets, &options, cache.Environment()))
 	settled.say()
 
 	started := time.Now()
@@ -1020,9 +1021,9 @@ func targetPackages(module, requested string) ([]string, error) {
 }
 
 // enumerate lists every defect in the targeted packages, those a `//mutest:accept` directive
-// accepts included, and says which directives accept nothing — at the start of the sweep, where
+// accepts included, and says which directives in the files being swept accept nothing — at the start of the sweep, where
 // somebody can still act on it, rather than in a report they read an hour later.
-func enumerate(module string, targets []string) ([]mutant.Mutant, error) {
+func enumerate(module string, targets []string, files map[string]bool) ([]mutant.Mutant, error) {
 	mutants := []mutant.Mutant{}
 
 	for _, target := range targets {
@@ -1032,6 +1033,10 @@ func enumerate(module string, targets []string) ([]mutant.Mutant, error) {
 		}
 		mutants = append(mutants, found.Mutants...)
 		for _, stale := range found.Unmatched {
+			// -files narrows the sweep to some files, and a warning about one it left out is noise.
+			if len(files) > 0 && !files[stale.File] {
+				continue
+			}
 			fmt.Fprintf(errOut, "%s matches no defect on that line; remove it, or name the operators that are there\n", stale)
 		}
 	}

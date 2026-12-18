@@ -109,13 +109,17 @@ earlier one decided. Run `mutest -cool -limit 20m` again and it goes on where it
 package and only the packages whose test binary holds that edit are tried again.
 
 A verdict is reused only while everything that decided it is byte-identical: this mutest build, the
-go command and its settings, `-budget` and `-against`, `go.mod` and `go.sum`, and every file in every
-package of the module the defect's test binary links, `testdata` included. A kept kill that no longer
-held would be a survivor nobody sees, so anything doubtful is tried again: errored and unmeasured
-results are never kept, nor is a package whose unmutated run was not clean.
+go command and its settings, `-budget` and `-against`, `go.mod`, `go.sum` and the workspace, the
+`vendor` directory and every local directory a `replace` or `use` points at, and every file — bytes
+and mode — in every package of the module the defect's test binary links, `testdata` and hidden
+directories included. A kept kill that no longer held would be a survivor nobody sees, so anything
+doubtful is tried again: errored and unmeasured results are never kept, nor is a package whose
+unmutated run was not clean, nor one that changed while the sweep was starting, nor — when a sweep
+stops early — a verdict from a shared build it had not yet checked.
 
-The verdicts live beside the build cache, one file per module, and every sweep prints the path.
-Delete it to start over.
+The verdicts live under your cache directory, in `mutest/verdicts` whatever `-cache` says, one file
+per module, and every sweep prints the path. Delete it to start over. A sweep that cannot open it —
+a read-only or full disk, a filesystem without locks — says so and tries everything.
 
 ## Accepting a defect nobody should test
 

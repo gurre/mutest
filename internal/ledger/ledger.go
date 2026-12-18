@@ -2,8 +2,9 @@
 // nothing has decided yet.
 //
 // A verdict is reused only under the fingerprint it was recorded with: a digest of the harness, the
-// go command, the settings that decide a verdict, the module's go.mod and go.sum, and every file in
-// every package the defect's test binary links from the module. Change any of those and the package
+// go command, the settings that decide a verdict, the module's go.mod and go.sum, what its build reads
+// from outside it — workspace, vendor directory, local replacements — and every file in every
+// package the defect's test binary links from the module. Change any of those and the package
 // is tried again from the start, so the ledger can make a sweep faster and cannot change what one
 // reports. A stale kill would be a survivor nobody sees, which is the one mistake this harness must
 // not make, so the fingerprint errs towards trying again.
@@ -13,8 +14,10 @@
 // whose path every sweep prints, starts over.
 //
 // The file is append-only JSON lines — what happened, in the order it happened — and what is known
-// now is folded from it, the latest entry for a defect winning. Every sweep rewrites it once at the
-// start without the entries its own fingerprints show are stale, so it does not grow without bound.
+// now is folded from it, the latest entry for a defect winning; a latest entry that is not reusable,
+// such as an errored retry, withdraws the ones before it. Every sweep rewrites it once at the
+// start without the entries its own fingerprints show are stale, so a package's outdated verdicts go
+// the next time it is swept; those of a package never swept again stay until the file is deleted.
 // Writers take an advisory lock beside it, so two sweeps of one module can share it.
 //
 // Only the standard library and this command's own packages are imported.
@@ -38,7 +41,8 @@ import (
 	"github.com/gurre/mutest/internal/scorecard"
 )
 
-// Location is where a module's ledger lives: beside mutest's build cache, one file per module root.
+// Location is where a module's ledger lives: under the user's cache directory, beside mutest's
+// default build cache whatever -cache says, one file per module root.
 //
 // It is outside the module on purpose. Timing decides some verdicts, so one machine's ledger is not
 // another's, and a file in the repository would be a merge conflict between every two sweeps.
@@ -148,6 +152,21 @@ func Open(path string, current map[string]Fingerprint) (*Ledger, error) {
 	}
 	defer unlock()
 
+	// Only the lock holder creates these, so any it does not hold was left by a sweep killed between
+	// writing a rewrite and renaming it into place.
+	orphans, err := filepath.Glob(path + ".*")
+	if err != nil {
+		return nil, fmt.Errorf("looking for abandoned rewrites of the verdicts: %w", err)
+	}
+	for _, orphan := range orphans {
+		if orphan == path+".lock" {
+			continue
+		}
+		if err := os.Remove(orphan); err != nil {
+			return nil, fmt.Errorf("removing an abandoned rewrite of the verdicts: %w", err)
+		}
+	}
+
 	entries, err := readEntries(path)
 	if err != nil {
 		return nil, err
@@ -156,10 +175,18 @@ func Open(path string, current map[string]Fingerprint) (*Ledger, error) {
 	for _, recorded := range entries {
 		switch typed := recorded.(type) {
 		case verdict:
-			if stale(current, typed.Result.Mutant.Site.Package, typed.Fingerprint) || !Cacheable(typed.Result.Outcome) {
+			if stale(current, typed.Result.Mutant.Site.Package, typed.Fingerprint) {
 				continue
 			}
-			book.verdicts[verdictKey{typed.Fingerprint, keyOf(typed.Result.Mutant)}] = typed.Result
+			found := verdictKey{typed.Fingerprint, keyOf(typed.Result.Mutant)}
+			// The latest line wins, and a latest line Cacheable refuses withdraws whatever came before
+			// it: a verdict the sweep went on to distrust must not outlive the distrust.
+			if !Cacheable(typed.Result.Outcome) {
+				delete(book.verdicts, found)
+
+				continue
+			}
+			book.verdicts[found] = typed.Result
 		case suite:
 			if stale(current, typed.Suite.Package, typed.Fingerprint) {
 				continue
@@ -226,17 +253,45 @@ func (l *Ledger) Suite(fingerprint Fingerprint, packageDir string) (scorecard.Su
 }
 
 // RecordVerdict appends a verdict as it lands, so a sweep that is interrupted keeps everything it
-// finished. An outcome Cacheable refuses is not recorded, and is not an error.
+// finished.
+//
+// Every outcome is appended. One Cacheable refuses is never reused, and it withdraws any verdict
+// recorded for the same defect before it: a trial the bench replaced with an errored retry, or
+// abandoned after distrusting it, must not leave the verdict it distrusted as the latest word.
 //
 // Example:
 //
 //	err := book.RecordVerdict(prints[result.Mutant.Site.Package], result)
 func (l *Ledger) RecordVerdict(fingerprint Fingerprint, result mutant.Result) error {
-	if !Cacheable(result.Outcome) {
-		return nil
+	if l.path == "" {
+		return errDetached
 	}
 
 	return l.append(verdict{Fingerprint: fingerprint, Result: result})
+}
+
+// Forget withdraws any verdict recorded for a defect under a fingerprint, so the next sweep tries
+// it again. It is for a verdict this sweep reported but could not check before it stopped.
+//
+// Example:
+//
+//	err := book.Forget(prints[defect.Site.Package], defect, "the sweep stopped before checking it")
+func (l *Ledger) Forget(fingerprint Fingerprint, defect mutant.Mutant, why string) error {
+	return l.RecordVerdict(fingerprint, mutant.Result{Mutant: defect, Outcome: mutant.Errored, Detail: why})
+}
+
+// errDetached is what a ledger that could not be opened says when asked to keep something.
+var errDetached = errors.New("there is no ledger to keep verdicts in")
+
+// Detached is a ledger that holds nothing and keeps nothing, for a sweep whose ledger could not be
+// opened. The ledger only saves time, so a cache directory that is read-only, full or on a
+// filesystem without locks costs the reuse rather than the sweep.
+//
+// Example:
+//
+//	book := ledger.Detached()
+func Detached() *Ledger {
+	return &Ledger{verdicts: map[verdictKey]mutant.Result{}, suites: map[suiteKey]scorecard.Suite{}}
 }
 
 // RecordSuite appends what a package's unmutated run found. Only a suite the report could measure
@@ -246,6 +301,9 @@ func (l *Ledger) RecordVerdict(fingerprint Fingerprint, result mutant.Result) er
 //
 //	err := book.RecordSuite(prints[suite.Package], suite)
 func (l *Ledger) RecordSuite(fingerprint Fingerprint, found scorecard.Suite) error {
+	if l.path == "" {
+		return errDetached
+	}
 	if found.Failure != "" {
 		return nil
 	}
@@ -258,6 +316,10 @@ func (l *Ledger) append(recorded entry) error {
 	if err != nil {
 		return err
 	}
+	// Each line also starts a line. A write torn by a full disk or a kill leaves no newline behind
+	// it, and without this the next verdict would be glued onto the torn one and lost with it; the
+	// empty lines this leaves in between decode as nothing and are dropped by the next rewrite.
+	line = append([]byte{'\n'}, line...)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()

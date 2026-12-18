@@ -51,20 +51,22 @@ type Directive struct {
 	// Line is the line the directive applies to: its own line when it ends a line of code, the
 	// next one when it stands alone.
 	Line int `json:"line"`
+	// Written is the line the comment itself is on, which is where somebody goes to fix it.
+	Written int `json:"written"`
 	// Operators are the operators it accepts on that line.
 	Operators []string `json:"operators"`
 	// Reason is why nobody should be asked to write a test for them.
 	Reason string `json:"reason"`
 }
 
-// String renders a directive as file:line and the operators it names, which terminals turn into a
-// link.
+// String renders a directive as file:line, the line it is written on, and the operators it names,
+// which terminals turn into a link to the comment.
 //
 // Example:
 //
 //	fmt.Println(directive) // internal/store/store.go:88 //mutest:accept shift
 func (d Directive) String() string {
-	return fmt.Sprintf("%s:%d %s %s", d.File, d.Line, acceptPrefix, strings.Join(d.Operators, ","))
+	return fmt.Sprintf("%s:%d %s %s", d.File, d.Written, acceptPrefix, strings.Join(d.Operators, ","))
 }
 
 // ParseDirective reads one comment's text, `//` included.
@@ -142,9 +144,10 @@ func directivesIn(source []byte, relativePath string) ([]Directive, error) {
 			continue
 		}
 		offset := file.Offset(position)
-		line := file.Line(position)
+		written := file.Line(position)
+		line := written
 		if err != nil {
-			return nil, fmt.Errorf("%s:%d: %s %w", relativePath, line, acceptPrefix, err)
+			return nil, fmt.Errorf("%s:%d: %s %w", relativePath, written, acceptPrefix, err)
 		}
 
 		// A directive alone on its line applies to the next one; one after code applies to that code.
@@ -155,12 +158,12 @@ func directivesIn(source []byte, relativePath string) ([]Directive, error) {
 
 		for _, operator := range operators {
 			if slices.Contains(accepted[line], operator) {
-				return nil, fmt.Errorf("%s:%d: %s %s is given twice for one line, and only one reason can stand", relativePath, line, acceptPrefix, operator)
+				return nil, fmt.Errorf("%s:%d: %s %s is given twice for line %d, and only one reason can stand", relativePath, written, acceptPrefix, operator, line)
 			}
 			accepted[line] = append(accepted[line], operator)
 		}
 
-		directives = append(directives, Directive{File: relativePath, Line: line, Operators: operators, Reason: reason})
+		directives = append(directives, Directive{File: relativePath, Line: line, Written: written, Operators: operators, Reason: reason})
 	}
 
 	return directives, nil

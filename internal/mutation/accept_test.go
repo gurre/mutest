@@ -102,6 +102,22 @@ func TestADirectiveThatMatchesNothingIsReported(t *testing.T) {
 	}
 }
 
+// TestAStaleDirectiveIsReportedWhereItIsWritten covers the warning's location for the line-above
+// form. It exists because the warning is a link somebody clicks to delete the comment, and the line
+// it applies to is one below it — often a blank line, once the code under it moved.
+func TestAStaleDirectiveIsReportedWhereItIsWritten(t *testing.T) {
+	root := acceptFixture(t, "package subject\n\nfunc F(a, b int) bool {\n\t//mutest:accept shift nothing shifts here\n\n\treturn a < b\n}\n")
+
+	_, enumeration := acceptedOperators(t, root)
+
+	if len(enumeration.Unmatched) != 1 {
+		t.Fatalf("want one directive reported as matching nothing, got %v", enumeration.Unmatched)
+	}
+	if got := enumeration.Unmatched[0].String(); !strings.HasPrefix(got, "subject/subject.go:4 ") {
+		t.Errorf("want the warning to point at the comment on line 4, got %q", got)
+	}
+}
+
 // TestAMalformedDirectiveRefusesTheSweep covers every way a directive can be written wrong. It
 // exists because one skipped instead of refused accepts nothing while looking like it does, and the
 // refusal must name the file and line and quote the syntax, so the fix is in the message.

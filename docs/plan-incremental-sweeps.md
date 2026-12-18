@@ -9,7 +9,7 @@ Right now every sweep re-runs every mutant. A `-limit 20m` session that stops ha
 Decisions the user made:
 - **Acceptance lives in the source**, as `//mutest:accept <op>[,<op>] <reason>`. It moves with the code and gets reviewed in PRs.
 - **Invalidation is per package.** A verdict is keyed by a fingerprint of everything the package's test binary links from the module. When a package or its tests change, that package re-runs; everything else is reused.
-- **The verdict ledger lives in the user cache dir**: `<UserCacheDir>/mutest/verdicts/<sha256(abs module path)[:16]>.jsonl`, beside the build cache at `…/mutest/build`. It is on by default with no flag. To start fresh, delete the file; its path is printed on every sweep.
+- **The verdict ledger lives in the user cache dir**: `<UserCacheDir>/mutest/verdicts/<sha256(abs module path)[:16]>.jsonl`, beside the default build cache at `…/mutest/build` whatever `-cache` says. It is on by default with no flag. To start fresh, delete the file; its path is printed on every sweep.
 
 Another agent is working in `internal/trial/bench.go`, `main.go` and the untracked `internal/schema/`. This plan does not touch `bench.go`. Its `main.go` changes are kept to a hook of about 20 lines, with the logic in new files.
 
@@ -153,3 +153,20 @@ Agent time estimate: about 2–3 hours including sweeps.
 - Found while doing so: two fresh sweeps of `internal/scorecard` disagree by 42 kills, all decided by
   the rapid property `TestTheReportDoesNotDependOnTheOrderTrialsSettled`. A kept verdict freezes
   whichever draw it saw, which is the "flaky kills persist" trade-off above, observed.
+- First review round (cache soundness, concurrency and crash safety, directive and docs) found:
+  - a shared build's verdict was kept before the bench checked it. A distrusted kill replaced by an
+    errored retry stayed the latest entry, and an interrupt before the check kept it unchecked.
+    Fixed with tombstones: every outcome is written, and one that is not reusable withdraws the ones
+    before it. A sweep that stops early also forgets the fresh verdicts of every defect the schema
+    could have laid into a shared build.
+    Gravestone: that over-approximation goes once the bench marks shared-build verdicts
+    provisional, or holds them until checked.
+  - fingerprint gaps, now covered: workspace files and members, local replace targets, `vendor/`,
+    hidden and underscore directories (only VCS directories are skipped), file modes, and more go env
+    settings (GOWORK, GOTOOLCHAIN, per-arch levels, cgo's C toolchain).
+  - an edit landing between enumeration, fingerprint and the module copies: the sweep re-fingerprints
+    after copying, checks each pending defect's original text at its offset, and keeps nothing for
+    a package that moved.
+  - a ledger that could not be opened refused the sweep; now it warns and the sweep runs uncached.
+  - smaller items: rewrites orphaned by a kill are removed, each appended line starts on a new line,
+    a stale directive is reported at the line it is written on, and `-files` narrows those warnings.

@@ -1,6 +1,7 @@
 package ledger
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -21,7 +22,7 @@ type Fingerprint string
 
 // formatVersion changes whenever what a fingerprint covers changes, so a ledger written by a
 // build that covered less is never read as if it covered as much.
-const formatVersion = "mutest-ledger-1"
+const formatVersion = "mutest-ledger-2"
 
 // Reacher answers which packages of the module a package's test binary links, itself included.
 // It reports false for a package it knows nothing about.
@@ -29,26 +30,30 @@ type Reacher interface {
 	Reaches(packageDir string) ([]string, bool)
 }
 
-// Settings are what besides the source decides a verdict.
+// Settings are what besides the module's own packages decides a verdict.
 type Settings struct {
 	// Harness identifies the mutest build. A different harness may enumerate, try or judge a
 	// defect differently, so nothing it recorded is reused. HarnessDigest computes it.
 	Harness string
 	// Toolchain identifies the go command and its configuration. ToolchainOf computes it.
 	Toolchain string
-	// Budget is how long a package's tests may run before the defect counts as caught by a hang.
-	Budget time.Duration
 	// Against is the package whose tests every defect runs, empty for each defect's own.
 	Against string
+	// Outside are the files and directories outside the module's packages that its build reads:
+	// the workspace file, workspace modules, local replacements and the vendor directory, as
+	// absolute paths. OutsideSources finds them. Each is hashed whole.
+	Outside []string
+	// Budget is how long a package's tests may run before the defect counts as caught by a hang.
+	Budget time.Duration
 }
 
 // Fingerprints computes one fingerprint per package.
 //
 // A package's covers the harness, the toolchain, the settings, the module's go.mod, go.sum and
-// go.work, and every file in every package its test binary links from the module — the test
-// package's when Settings.Against names one — and in each one's directories that are not packages
-// of their own, testdata included. A package the reacher does not know is left out: its verdicts
-// are never reused, because nothing says what they depended on.
+// go.work, everything in Settings.Outside, and every file in every package its test binary links
+// from the module — the test package's when Settings.Against names one — and in each one's
+// directories that are not packages of their own, testdata included. A package the reacher does
+// not know is left out: its verdicts are never reused, because nothing says what they depended on.
 //
 // Example:
 //
@@ -64,6 +69,11 @@ func Fingerprints(module string, packages []string, reacher Reacher, settings Se
 	writeField(shared, settings.Against)
 	for _, name := range []string{"go.mod", "go.sum", "go.work", "go.work.sum"} {
 		if err := hashFile(shared, filepath.Join(module, name), name); err != nil {
+			return prints, err
+		}
+	}
+	for _, outside := range settings.Outside {
+		if err := hashPath(shared, outside); err != nil {
 			return prints, err
 		}
 	}
@@ -110,25 +120,30 @@ func Fingerprints(module string, packages []string, reacher Reacher, settings Se
 	return prints, nil
 }
 
-// directoryDigest hashes one package directory: every regular file's name and bytes, and every
-// subdirectory that is not a package of its own, recursively.
+// directoryDigest hashes one package directory: every regular file's name, mode and bytes, and
+// every subdirectory that is not a package of its own, recursively.
 //
 // testdata is always walked, whatever it holds, because tests read it. Any other subdirectory
 // holding a .go file or a go.mod is another package, which a closure that links it covers
 // separately — and walking it would invalidate this package's verdicts on every edit to code its
-// tests never run. Directories whose names start with a dot or an underscore are skipped: the go
-// command ignores them, and .git changes on every commit. Symbolic links are skipped, as the module
-// copies skip them.
+// tests never run. Directories starting with a dot or an underscore are walked, because embed can
+// reach them; only a version control system's own directory is skipped, since it changes on every
+// commit and no build reads it. Symbolic links are skipped, as the module copies skip them.
 func directoryDigest(module, packageDir string) ([]byte, error) {
 	digest := sha256.New()
-	if err := walkDirectory(digest, filepath.Join(module, filepath.FromSlash(packageDir)), ""); err != nil {
+	if err := walkDirectory(digest, filepath.Join(module, filepath.FromSlash(packageDir)), "", false); err != nil {
 		return nil, err
 	}
 
 	return digest.Sum(nil), nil
 }
 
-func walkDirectory(digest hash.Hash, directory, relative string) error {
+// versionControl are the directories no build reads and every commit rewrites.
+var versionControl = []string{".git", ".hg", ".svn", ".jj", ".bzr"}
+
+// walkDirectory hashes a directory recursively. With everything false, subdirectories that are
+// packages of their own are left to their own digests; with it true, the whole tree is hashed.
+func walkDirectory(digest hash.Hash, directory, relative string, everything bool) error {
 	entries, err := os.ReadDir(directory)
 	// Written as absent rather than refused, as a missing file is, so creating it changes the digest.
 	if os.IsNotExist(err) {
@@ -152,10 +167,10 @@ func walkDirectory(digest hash.Hash, directory, relative string) error {
 				return err
 			}
 		case entry.IsDir():
-			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			if slices.Contains(versionControl, name) {
 				continue
 			}
-			if name != "testdata" {
+			if !everything && name != "testdata" {
 				own, err := isPackage(path)
 				if err != nil {
 					return err
@@ -165,7 +180,7 @@ func walkDirectory(digest hash.Hash, directory, relative string) error {
 				}
 			}
 			writeField(digest, inner+"/")
-			if err := walkDirectory(digest, path, inner); err != nil {
+			if err := walkDirectory(digest, path, inner, everything); err != nil {
 				return err
 			}
 		}
@@ -192,10 +207,30 @@ func isPackage(directory string) (bool, error) {
 	return false, nil
 }
 
-// hashFile writes a file's name and bytes into the digest. A file that does not exist is written
-// as absent rather than skipped, so creating one changes the digest.
+// hashPath hashes a file, or a whole directory tree, under its own path.
+func hashPath(digest hash.Hash, path string) error {
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		writeField(digest, path+" absent")
+
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading %s to fingerprint it: %w", path, err)
+	}
+	if !info.IsDir() {
+		return hashFile(digest, path, path)
+	}
+	writeField(digest, path+"/")
+
+	return walkDirectory(digest, path, path, true)
+}
+
+// hashFile writes a file's name, mode and bytes into the digest. The mode is there because a
+// script in testdata that stops being executable changes what its test does. A file that does not
+// exist is written as absent rather than skipped, so creating one changes the digest.
 func hashFile(digest hash.Hash, path, name string) error {
-	file, err := os.Open(path) //nolint:gosec // a file inside the module being measured
+	file, err := os.Open(path) //nolint:gosec // a file the module's build reads
 	if os.IsNotExist(err) {
 		writeField(digest, name+" absent")
 
@@ -206,7 +241,13 @@ func hashFile(digest hash.Hash, path, name string) error {
 	}
 	defer file.Close() //nolint:errcheck // read-only; a close error cannot lose data
 
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("reading %s to fingerprint it: %w", path, err)
+	}
+
 	writeField(digest, name)
+	writeField(digest, info.Mode().Perm().String())
 	content := sha256.New()
 	if _, err := io.Copy(content, file); err != nil {
 		return fmt.Errorf("reading %s to fingerprint it: %w", path, err)
@@ -244,8 +285,16 @@ func HarnessDigest() (string, error) {
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
+// toolchainSettings are the go command's settings that change what a test binary is: which
+// compiler, for which machine, with which flags, experiments, workspace and C toolchain.
+var toolchainSettings = []string{
+	"GOVERSION", "GOTOOLCHAIN", "GOOS", "GOARCH", "GOFLAGS", "GOEXPERIMENT", "GOWORK",
+	"GOAMD64", "GOARM", "GOARM64", "GO386", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOWASM",
+	"CGO_ENABLED", "CC", "CXX", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_FFLAGS", "CGO_LDFLAGS", "PKG_CONFIG",
+}
+
 // ToolchainOf identifies the go command a module's tests will be run with, and how it is
-// configured: version, platform, flags, cgo and experiments.
+// configured: version, platform, flags, experiments, workspace and the C toolchain cgo uses.
 //
 // It asks the go command from inside the module and with the sweep's environment, because a
 // toolchain directive or a GOFLAGS there selects a different compiler than the one on PATH.
@@ -254,7 +303,11 @@ func HarnessDigest() (string, error) {
 //
 //	settings.Toolchain, err = ledger.ToolchainOf("/path/to/module", cache.Environment())
 func ToolchainOf(module string, environment []string) (string, error) {
-	command := exec.Command("go", "env", "GOVERSION", "GOOS", "GOARCH", "GOFLAGS", "CGO_ENABLED", "GOEXPERIMENT", "GOAMD64", "GOARM64")
+	return goEnv(module, environment, toolchainSettings...)
+}
+
+func goEnv(module string, environment []string, names ...string) (string, error) {
+	command := exec.Command("go", append([]string{"env"}, names...)...) //nolint:gosec // fixed names
 	command.Dir = module
 	command.Env = append(os.Environ(), environment...)
 
@@ -262,8 +315,120 @@ func ToolchainOf(module string, environment []string) (string, error) {
 	command.Stdout = &out
 	command.Stderr = &problems
 	if err := command.Run(); err != nil {
-		return "", fmt.Errorf("asking the go command which toolchain it is: %w: %s", err, problems.String())
+		return "", fmt.Errorf("asking the go command how it is configured: %w: %s", err, problems.String())
 	}
 
 	return out.String(), nil
+}
+
+// OutsideSources finds what the module's build reads from outside its own packages: the vendor
+// directory, the workspace file the go command uses, the modules that workspace uses, and every
+// local directory a replace directive in go.mod or go.work points at.
+//
+// A change in any of them can turn a kill into a survivor without a file of the module changing,
+// so each is hashed whole into every fingerprint. Only one level is followed: a replacement's own
+// replacements are not.
+//
+// Example:
+//
+//	settings.Outside, err = ledger.OutsideSources("/path/to/module", cache.Environment())
+func OutsideSources(module string, environment []string) ([]string, error) {
+	sources := []string{}
+
+	vendor := filepath.Join(module, "vendor")
+	if info, err := os.Stat(vendor); err == nil && info.IsDir() {
+		sources = append(sources, vendor)
+	}
+
+	locals, err := localPaths(filepath.Join(module, "go.mod"))
+	if err != nil {
+		return sources, err
+	}
+	sources = append(sources, locals...)
+
+	workspace, err := goEnv(module, environment, "GOWORK")
+	if err != nil {
+		return sources, err
+	}
+	if workspace = strings.TrimSpace(workspace); workspace != "" && workspace != "off" {
+		sources = append(sources, workspace)
+		members, err := localPaths(workspace)
+		if err != nil {
+			return sources, err
+		}
+		sources = append(sources, members...)
+	}
+
+	// The module itself is covered package by package; hashing it whole would invalidate every
+	// verdict on every edit.
+	kept := sources[:0]
+	for _, source := range sources {
+		if filepath.Clean(source) != filepath.Clean(module) {
+			kept = append(kept, filepath.Clean(source))
+		}
+	}
+	slices.Sort(kept)
+
+	return slices.Compact(kept), nil
+}
+
+// localPaths reads the local directories a go.mod or go.work names: the target of every replace
+// directive that is a filesystem path, and every use directive, resolved against the file's own
+// directory. A file that does not exist names none.
+func localPaths(file string) ([]string, error) {
+	content, err := os.ReadFile(file) //nolint:gosec // the module's own go.mod or go.work
+	if os.IsNotExist(err) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading %s for the local directories it names: %w", file, err)
+	}
+
+	base := filepath.Dir(file)
+	paths := []string{}
+	inUse := false
+
+	lines := bufio.NewScanner(bytes.NewReader(content))
+	for lines.Scan() {
+		line, _, _ := strings.Cut(lines.Text(), "//")
+		line = strings.TrimSpace(line)
+
+		var candidate string
+		switch {
+		case strings.Contains(line, "=>"):
+			_, target, _ := strings.Cut(line, "=>")
+			if fields := strings.Fields(target); len(fields) > 0 {
+				candidate = fields[0]
+			}
+		case line == "use (":
+			inUse = true
+		case inUse && line == ")":
+			inUse = false
+		case inUse && line != "":
+			candidate = line
+		case strings.HasPrefix(line, "use "):
+			candidate = strings.TrimSpace(strings.TrimPrefix(line, "use "))
+		}
+
+		candidate = strings.Trim(candidate, "\"`")
+		if !isLocalPath(candidate) {
+			continue
+		}
+		if !filepath.IsAbs(candidate) {
+			candidate = filepath.Join(base, filepath.FromSlash(candidate))
+		}
+		paths = append(paths, candidate)
+	}
+	if err := lines.Err(); err != nil {
+		return nil, fmt.Errorf("reading %s for the local directories it names: %w", file, err)
+	}
+
+	return paths, nil
+}
+
+// isLocalPath reports whether a replace target or use entry is a filesystem path rather than a
+// module path, by the go command's own rule: it starts with ./ or ../, or is absolute.
+func isLocalPath(candidate string) bool {
+	return candidate == "." || candidate == ".." ||
+		strings.HasPrefix(candidate, "./") || strings.HasPrefix(candidate, "../") || filepath.IsAbs(candidate)
 }

@@ -306,3 +306,70 @@ func normalised(recorded entry) string {
 
 	return string(line)
 }
+
+// TestADistrustedVerdictIsWithdrawnByWhatReplacedIt covers tombstones. It exists because the bench
+// replaces a verdict it came to distrust with an errored retry or an abandoned one, and if only
+// reusable outcomes were written the distrusted kill would stay the latest word and be reused.
+func TestADistrustedVerdictIsWithdrawnByWhatReplacedIt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "verdicts.jsonl")
+	book := openAt(t, path, map[string]Fingerprint{})
+	defect := defectAt("a", 0)
+
+	if err := book.RecordVerdict("one", mutant.Result{Mutant: defect, Outcome: mutant.Killed}); err != nil {
+		t.Fatalf("recording: %v", err)
+	}
+	if err := book.RecordVerdict("one", mutant.Result{Mutant: defect, Outcome: mutant.Errored, Detail: "retry interrupted"}); err != nil {
+		t.Fatalf("recording the retry: %v", err)
+	}
+	if _, ok := openAt(t, path, map[string]Fingerprint{}).Verdict("one", defect); ok {
+		t.Error("a kill replaced by an errored retry was reused")
+	}
+
+	if err := book.RecordVerdict("one", mutant.Result{Mutant: defect, Outcome: mutant.Survived}); err != nil {
+		t.Fatalf("recording: %v", err)
+	}
+	if err := book.Forget("one", defect, "the sweep stopped before checking it"); err != nil {
+		t.Fatalf("forgetting: %v", err)
+	}
+	if _, ok := openAt(t, path, map[string]Fingerprint{}).Verdict("one", defect); ok {
+		t.Error("a forgotten verdict was reused")
+	}
+}
+
+// TestAnAbandonedRewriteIsRemoved covers a sweep killed between writing a rewrite and renaming it.
+// It exists because nothing else ever removes those files, and every such kill would leave one
+// more copy of the whole ledger in the user's cache directory.
+func TestAnAbandonedRewriteIsRemoved(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "verdicts.jsonl")
+	orphan := path + ".123456"
+	if err := os.WriteFile(orphan, []byte("left behind\n"), 0o600); err != nil {
+		t.Fatalf("leaving an orphan: %v", err)
+	}
+
+	openAt(t, path, map[string]Fingerprint{})
+
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Errorf("the abandoned rewrite is still there: %v", err)
+	}
+	if _, err := os.Stat(path + ".lock"); err != nil {
+		t.Errorf("the lock must survive the cleanup: %v", err)
+	}
+}
+
+// TestADetachedLedgerReusesNothingAndSaysSo covers the ledger a sweep uses when its own could not be
+// opened. It exists because the ledger only saves time: a read-only cache must cost the reuse, not
+// the sweep, and a write to nowhere must be an error the sweep can say rather than a silent no-op.
+func TestADetachedLedgerReusesNothingAndSaysSo(t *testing.T) {
+	book := Detached()
+
+	if _, ok := book.Verdict("one", defectAt("a", 0)); ok {
+		t.Error("a detached ledger returned a verdict")
+	}
+	if err := book.RecordVerdict("one", mutant.Result{Mutant: defectAt("a", 0), Outcome: mutant.Killed}); err == nil {
+		t.Error("recording into a detached ledger must say it kept nothing")
+	}
+	if err := book.RecordSuite("one", scorecard.Suite{Package: "a"}); err == nil {
+		t.Error("recording a suite into a detached ledger must say it kept nothing")
+	}
+}

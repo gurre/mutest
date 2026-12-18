@@ -1,11 +1,13 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/gurre/mutest/internal/ledger"
 	"github.com/gurre/mutest/internal/mutant"
+	"github.com/gurre/mutest/internal/mutation"
 	"github.com/gurre/mutest/internal/scorecard"
 )
 
@@ -68,7 +70,7 @@ func TestSettlingTriesOnlyWhatNothingDecided(t *testing.T) {
 		defectIn("done", 0), defectIn("done", 1), defectIn("half", 0), defectIn("nosuite", 0),
 	})
 
-	settled := settle(mutants, book, prints)
+	settled := settle(mutants, kept{book: book, prints: prints})
 
 	pending := map[string]int{}
 	for _, defect := range settled.pending {
@@ -109,7 +111,7 @@ func TestMergingReportsEveryDefectAndKeepsTheFreshBaselines(t *testing.T) {
 	mutants := []mutant.Mutant{defectIn("done", 0), defectIn("half", 0), defectIn("half", 1)}
 	book := bookWith(t, prints, []string{"done"}, []mutant.Mutant{defectIn("done", 0), defectIn("half", 0)})
 
-	settled := settle(mutants, book, prints)
+	settled := settle(mutants, kept{book: book, prints: prints})
 	fresh := []mutant.Result{{Mutant: defectIn("half", 1), Outcome: mutant.Survived}}
 	settled.record(fresh[0])
 
@@ -136,5 +138,122 @@ func TestMergingReportsEveryDefectAndKeepsTheFreshBaselines(t *testing.T) {
 	}
 	if result, ok := reopened.Verdict("f2", defectIn("half", 1)); !ok || result.Outcome != mutant.Survived {
 		t.Error("the fresh verdict was not kept for the next sweep")
+	}
+}
+
+// subjectModule writes a one-package module whose function holds a boundary inside a condition and
+// a call statement outside any, and returns its root and the package's defects.
+func subjectModule(t *testing.T) (string, []mutant.Mutant) {
+	t.Helper()
+
+	root := t.TempDir()
+	for name, body := range map[string]string{
+		"go.mod":            "module example\n\ngo 1.23\n",
+		"subject/s.go":      "package subject\n\nfunc F(a, b int) bool {\n\tg()\n\treturn a < b\n}\n\nfunc g() {}\n",
+		"subject/s_test.go": "package subject\n",
+	} {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatalf("creating %s: %v", name, err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatalf("writing %s: %v", name, err)
+		}
+	}
+
+	enumeration, err := mutation.Enumerate(root, "subject")
+	if err != nil {
+		t.Fatalf("enumerating: %v", err)
+	}
+
+	return root, enumeration.Mutants
+}
+
+// TestAPackageThatChangedWhileTheSweepStartedKeepsNothing covers recheck. It exists because the
+// trials run on copies taken after the fingerprint and the enumeration, and a verdict about code
+// that changed in between, kept under the old fingerprint, comes back as a stale kill when the
+// change is reverted.
+func TestAPackageThatChangedWhileTheSweepStartedKeepsNothing(t *testing.T) {
+	for name, edit := range map[string]func(t *testing.T, root string){
+		// The fingerprint moved: what reprint sees differs from what was opened against.
+		"fingerprint": func(*testing.T, string) {},
+		// The fingerprint agrees but the text a defect replaces is no longer at its offset.
+		"offsets": func(t *testing.T, root string) {
+			if err := os.WriteFile(filepath.Join(root, "subject", "s.go"), []byte("package subject\n\n// moved\nfunc F(a, b int) bool {\n\tg()\n\treturn a < b\n}\n\nfunc g() {}\n"), 0o600); err != nil {
+				t.Fatalf("editing: %v", err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, mutants := subjectModule(t)
+			prints := map[string]ledger.Fingerprint{"subject": "before"}
+			after := prints["subject"]
+			if name == "fingerprint" {
+				after = "after"
+			}
+			book := bookWith(t, prints, nil, nil)
+			settled := settle(mutants, kept{book: book, prints: prints, reprint: func() (map[string]ledger.Fingerprint, error) {
+				return map[string]ledger.Fingerprint{"subject": after}, nil
+			}})
+			edit(t, root)
+
+			settled.recheck(root)
+
+			if _, known := settled.kept.prints["subject"]; known {
+				t.Error("a package that changed under the sweep would still have its verdicts kept")
+			}
+		})
+	}
+
+	// And the control: nothing changed, so everything is kept.
+	root, mutants := subjectModule(t)
+	prints := map[string]ledger.Fingerprint{"subject": "same"}
+	settled := settle(mutants, kept{book: bookWith(t, prints, nil, nil), prints: prints, reprint: func() (map[string]ledger.Fingerprint, error) {
+		return map[string]ledger.Fingerprint{"subject": "same"}, nil
+	}})
+	settled.recheck(root)
+	if _, known := settled.kept.prints["subject"]; !known {
+		t.Error("a package nothing changed in lost its fingerprint, so nothing would ever be kept")
+	}
+}
+
+// TestAStoppedSweepForgetsOnlyVerdictsAShareBuildCouldHaveGiven covers forgetUnchecked. It exists
+// because the bench checks a shared build's verdicts only after every trial, so a -limit sweep stops
+// with some unchecked — and keeping those is a kill nobody verified, while forgetting the verdicts
+// of defects that had a build of their own would throw away the -limit session for nothing.
+func TestAStoppedSweepForgetsOnlyVerdictsAShareBuildCouldHaveGiven(t *testing.T) {
+	root, mutants := subjectModule(t)
+	prints := map[string]ledger.Fingerprint{"subject": "one"}
+	book := bookWith(t, prints, nil, nil)
+	settled := settle(mutants, kept{book: book, prints: prints})
+
+	fresh := make([]mutant.Result, 0, len(mutants))
+	for _, defect := range mutants {
+		result := mutant.Result{Mutant: defect, Outcome: mutant.Killed}
+		fresh = append(fresh, result)
+		settled.record(result)
+	}
+
+	settled.forgetUnchecked(root, fresh)
+
+	reopened, err := ledger.Open(book.Path(), prints)
+	if err != nil {
+		t.Fatalf("reopening: %v", err)
+	}
+	sawShared, sawOwn := false, false
+	for _, defect := range mutants {
+		_, kept := reopened.Verdict("one", defect)
+		inCondition := defect.Operator == "conditional-boundary" || defect.Operator == "negate-conditional"
+		switch {
+		case inCondition && kept:
+			t.Errorf("%s could have shared a build and was kept unchecked", defect)
+		case !inCondition && !kept && defect.Operator == "remove-statement":
+			t.Errorf("%s had a build of its own and was forgotten", defect)
+		}
+		sawShared = sawShared || inCondition
+		sawOwn = sawOwn || defect.Operator == "remove-statement"
+	}
+	if !sawShared || !sawOwn {
+		t.Fatalf("the fixture must hold both kinds of defect, got %v", mutants)
 	}
 }
