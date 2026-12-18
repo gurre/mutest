@@ -1858,3 +1858,32 @@ func TestTheMutantsOfOneSiteKeepTheirOrder(t *testing.T) {
 		}
 	}
 }
+
+// TestAnArmOfOneOtherStatementIsStillEmptied covers the other side of leftToOtherOperators: only a
+// single call or a single `=` write is left to another operator. A receive, a compound assignment
+// or a declaration on its own is an arm no other operator removes whole, so case-empty still asks
+// about it.
+func TestAnArmOfOneOtherStatementIsStillEmptied(t *testing.T) {
+	mutants := generate(t, "package subject\n\nfunc f(n int, ch chan int, g func() int) int {\n\tswitch n {\n\tcase 1:\n\t\t<-ch\n\tcase 2:\n\t\tn += 2\n\tcase 3:\n\t\tv := g()\n\t\t_ = v\n\t}\n\n\treturn n\n}\n")
+
+	emptied := map[string]bool{}
+	for _, candidate := range operated(mutants, "case-empty") {
+		emptied[candidate.Original] = true
+	}
+	for _, body := range []string{"<-ch", "n += 2", "v := g()\n\t\t_ = v"} {
+		if !emptied[body] {
+			t.Errorf("the arm %q must still be emptied, got %v", body, emptied)
+		}
+	}
+}
+
+// TestOnlyAnErrAccessorIsSparedTheUnwrapping covers how narrow error-chain's exclusion is: a call
+// named Err with no arguments hands back an error it holds, but any other call — Wait, or an Err that
+// takes an argument and so is not that accessor — returns whatever it was given, wrapped or not.
+func TestOnlyAnErrAccessorIsSparedTheUnwrapping(t *testing.T) {
+	mutants := generate(t, "package subject\n\nimport \"errors\"\n\ntype waiter interface {\n\tWait() error\n\tErr(int) error\n}\n\nvar errX = errors.New(\"x\")\n\nfunc f(w waiter) bool {\n\treturn errors.Is(w.Wait(), errX) || errors.Is(w.Err(1), errX)\n}\n")
+
+	if found := operated(mutants, "error-chain"); len(found) != 2 {
+		t.Errorf("errors.Is on any call but a bare Err() must still be compared unwrapped, got %v", found)
+	}
+}
