@@ -115,6 +115,9 @@ func TestEveryMutantIsLaidOutExactlyOnce(t *testing.T) {
 
 		seen := map[int]int{}
 		for _, chunk := range layout.Chunks {
+			if len(chunk.Members) == 0 {
+				t.Fatalf("a chunk carries nothing, so it is a build for no defect")
+			}
 			source := string(chunk.Files["subject/subject.go"])
 			wraps := len(chunk.Members) - chunk.Copies
 			for id, member := range chunk.Members {
@@ -282,7 +285,10 @@ func TestWhatNoChunkCanCarryIsLeftStandalone(t *testing.T) {
 		"//go:noinline\nfunc G(n int) int {\n\treturn n * 3\n}\n\n" +
 		"func H() (n int) {\n\tdefer func() { recover() }()\n\n\treturn 4 + 4\n}\n\n" +
 		"func _() int {\n\treturn 6 - 1\n}\n\n" +
-		"func K(t interface{ Helper() }) int {\n\tt.Helper()\n\n\treturn 9 / 3\n}\n"
+		"func K(t interface{ Helper() }) int {\n\tt.Helper()\n\n\treturn 9 / 3\n}\n\n" +
+		"// M doubles, and its doc comment is no directive.\nfunc M(n int) int {\n\treturn n * 2\n}\n\n" +
+		"func Z[_ any]() int {\n\treturn 1 + 1\n}\n\n" +
+		"func L() int {return 2+3}\n"
 	at := func(text string) int { return strings.Index(source, text) }
 	defect := func(text string, within, length int, replacement string) mutant.Mutant {
 		return mutant.Mutant{Site: mutant.Site{Package: "subject", File: "subject/subject.go", Offset: at(text) + within, Length: length}, Replacement: replacement}
@@ -297,15 +303,18 @@ func TestWhatNoChunkCanCarryIsLeftStandalone(t *testing.T) {
 		defect("+=", 0, 2, "-="),
 		defect("n > limit2", 2, 1, ">="),
 		defect("9 / 3", 2, 1, "*"),
+		defect("n * 2", 2, 1, "/"),
+		defect("1 + 1", 2, 1, "-"),
+		defect("2+3", 2, 1, "4"),
 	}
 
 	layout := Lay(map[string][]byte{"subject/subject.go": []byte(source)}, mutants)
 
-	if !slices.Equal(layout.Standalone, []int{0, 1, 2, 3, 4, 5, 8}) {
-		t.Errorf("the constant, the initialisers, init, the directive, recover, _ and a test helper must stay standalone, got %v", layout.Standalone)
+	if !slices.Equal(layout.Standalone, []int{0, 1, 2, 3, 4, 5, 8, 10}) {
+		t.Errorf("the constant, the initialisers, init, the directive, recover, _, a test helper and a blank type parameter must stay standalone, got %v", layout.Standalone)
 	}
-	if len(layout.Chunks) != 1 || !slices.Equal(layout.Chunks[0].Members, []int{7, 6}) || layout.Chunks[0].Copies != 1 {
-		t.Errorf("the comparison must be wrapped and the statement copied, got %+v", layout.Chunks)
+	if len(layout.Chunks) != 1 || !slices.Equal(layout.Chunks[0].Members, []int{7, 6, 9, 11}) || layout.Chunks[0].Copies != 3 {
+		t.Errorf("the comparison must be wrapped, and the statement, the documented function and the one-line body copied, got %+v", layout.Chunks)
 	}
 }
 
@@ -366,5 +375,58 @@ func TestAPackageThatReadsFunctionNamesGetsNoCopies(t *testing.T) {
 
 	if laid := Lay(map[string][]byte{"subject/subject.go": []byte(plain)}, defect(plain)); len(laid.Chunks) != 1 || laid.CopiesRefused != "" {
 		t.Errorf("a package reading no names must still be copied, got %d chunks, refused %q", len(laid.Chunks), laid.CopiesRefused)
+	}
+}
+
+// TestCopiesAreDealtIntoChunksUpToTheBudget covers how copies are dealt. A chunk takes copies until
+// the next would take it past the budget, and then a new one starts, so the number of builds a
+// package costs follows the size of its copies; at the default budget, a handful of small copies
+// share one build. Six copies of one function of s bytes against a budget of exactly 2s must come out
+// as three chunks of two: the boundary is inclusive.
+func TestCopiesAreDealtIntoChunksUpToTheBudget(t *testing.T) {
+	const source = "package subject\n\nfunc F(n int) int {\n\tn += 1\n\tn += 2\n\tn += 3\n\tn += 4\n\tn += 5\n\tn += 6\n\n\treturn n\n}\n"
+	var mutants []mutant.Mutant
+	for at := strings.Index(source, "+="); at >= 0; {
+		mutants = append(mutants, mutant.Mutant{Site: mutant.Site{Package: "subject", File: "subject/subject.go", Offset: at, Length: 2}, Replacement: "-="})
+		next := strings.Index(source[at+2:], "+=")
+		if next < 0 {
+			break
+		}
+		at += 2 + next
+	}
+	size := strings.LastIndex(source, "}") + 1 - strings.Index(source, "func F")
+	sources := map[string][]byte{"subject/subject.go": []byte(source)}
+
+	var counts []int
+	for _, chunk := range lay(sources, mutants, 2*size).Chunks {
+		counts = append(counts, len(chunk.Members))
+	}
+	if !slices.Equal(counts, []int{2, 2, 2}) {
+		t.Errorf("six copies of %d bytes against a budget of %d must make three chunks of two, got %v", size, 2*size, counts)
+	}
+	if laid := Lay(sources, mutants); len(laid.Chunks) != 1 || len(laid.Chunks[0].Members) != len(mutants) {
+		t.Errorf("at the default budget six small copies must share one chunk, got %d chunks", len(laid.Chunks))
+	}
+}
+
+// TestTheSelectorDeclaresThePackagesOwnName covers a package whose name is not its directory's. The
+// selector's file joins the package, so it must declare the package's name; declaring the directory's
+// makes the chunk a build error, and every defect in it falls back to a build of its own. The
+// variable reads its own package's prefix from the environment, which is the directory, so a binary
+// linking schemata of several packages switches on only this one's defect.
+func TestTheSelectorDeclaresThePackagesOwnName(t *testing.T) {
+	const source = "package other\n\nfunc F(n int) int {\n\tn += 1\n\n\treturn n\n}\n"
+	laid := Lay(map[string][]byte{"lib/x.go": []byte(source)}, []mutant.Mutant{
+		{Site: mutant.Site{Package: "lib", File: "lib/x.go", Offset: strings.Index(source, "+="), Length: 2}, Replacement: "-="},
+	})
+	if len(laid.Chunks) != 1 {
+		t.Fatalf("the defect must be carried, got %d chunks", len(laid.Chunks))
+	}
+	selector := string(laid.Chunks[0].Files["lib/0_mutestActive.go"])
+	if !strings.Contains(selector, "\npackage other\n") {
+		t.Errorf("the selector must declare package other, got:\n%s", selector)
+	}
+	if !strings.Contains(selector, `"lib="`) {
+		t.Errorf("the selector must read the directory's prefix, lib=, got:\n%s", selector)
 	}
 }

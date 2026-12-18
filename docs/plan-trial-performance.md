@@ -384,8 +384,11 @@ confirmation land, its verdicts are sent on only then, and confirmations lead th
 On `internal/scorecard`, a 10 s `-limit` sweep followed by a full one: HEAD dropped 170 shared
 verdicts and the next sweep tried everything again; now the next sweep reused 218 and tried 131.
 
-Measured by hand on this module (M4 Pro, Go 1.27.4, private cache, fresh ledger, one run each, load
-average 17–32 from other sessions, so wall clock is indicative only):
+Measured by hand on this module (M4 Pro, Go 1.27.4, a private cache shared across runs, fresh
+ledger, one run each in the fixed order before → after → `-batch 1`, load average 17–32 from other
+sessions). Warm cache and load drift favour the later run, and sys time, 40–45% of the CPU here, is
+sensitive to load, so the size of the effect (2–3× on CPU) is credible and the exact percentages are
+indicative:
 
 | Package (defects) | CPU before → after | Wall before → after |
 |-------------------|--------------------|---------------------|
@@ -394,15 +397,30 @@ average 17–32 from other sessions, so wall clock is indicative only):
 | internal/scorecard (349) | 62.9 s → 20.1 s (−68%) | 11.1 s → 3.8 s |
 
 Verdicts against `-batch 1` (every defect alone): identical for mutant and coverage. Scorecard
-differed in 5, and two `-batch 1` runs differ from each other in 5–6 of the same kind, all decided
-by its rapid properties' random draws, so the difference is the suite's, not the copies'.
+differed in 5 of 349; the build before copies and three repeated `-batch 1` runs differ from each
+other by 4–7 of the same kind, one pair of them flipping between survived and unreached in the
+unmutated coverage run, so the difference is within the suite's run-to-run variation. That is
+evidence the copies add no drift, not proof.
 
-Benchmark fixture (benchstat, 6 runs): one package −11% cpu-s/mutant, −25% trial
-invocations/mutant; sixteen packages unchanged, because the fixture's defects there are conditions.
+Benchmark fixture (benchstat, 6 runs): one package −11% cpu-s/mutant and −25% trial
+invocations/mutant; no change detected for sixteen packages, whose fixture defects are conditions.
+On the one-package shape wall time (+38%), setup (+59%) and probe time (+35%) rose too. Setup and
+probing run before any shared build exists, and the two sides ran 17 minutes apart rather than
+interleaved on a loaded machine, so those rises are not attributed to this change.
 
-Copy budget per chunk, `internal/scorecard`, two runs each: 64 KiB ~26 cpu-s, 256 KiB ~22, 1 MiB
-~19, 4 MiB ~18. Set to 1 MiB: beyond it the gain is within noise, while compile memory per worker
-and the cost of a chunk that falls back keep growing.
+Copy budget per chunk, `internal/scorecard`, two runs each, not interleaved: 64 KiB ~26 cpu-s,
+256 KiB ~22, 1 MiB ~19, 4 MiB ~18. At ~15% noise that mildly supports going past 256 KiB and cannot
+separate 1 MiB from 4 MiB. 1 MiB is a reversible default: past it, compile memory per worker and
+the cost of a chunk that falls back keep growing. Settling it takes five interleaved runs per setting
+on a quiet machine.
+
+A review board (Go toolchain, soundness, concurrency, benchmarking method) found one wrong verdict.
+A callee that reads its caller's name off the stack saw the copy's name, so defects their own builds
+leave alive were reported killed, and the per-chunk sample missed it. A package whose code or tests
+read names or frames off the stack now gets no copies. Smaller findings fixed: two blank parameters
+in one field, test helpers, positions under an existing `//line`, and a check run against trials that
+a stop had killed. An initialisation cycle that only the union of several copies forms makes a chunk
+fall back, which costs speed and is left as is.
 
 A review board (toolchain, soundness, concurrency, benchmarking) found one wrong-verdict bug in shared
 builds — one mutant number switched on defects in two linked packages — and several smaller ones;

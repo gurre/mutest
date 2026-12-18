@@ -281,10 +281,11 @@ func (c *chunkBuilder) finish(selector string) {
 		c.edits[described.file] = append(c.edits[described.file], described.renames...)
 		c.edits[described.file] = append(c.edits[described.file], splice{start: described.brace, end: described.brace, text: dispatch})
 	}
-	// A file that only gains copies still has to be written, with nothing spliced.
+	// Every file that gains a copy gains its function's dispatch too, so every appended file has an
+	// edit and is written. One that did not would lose its copies silently, which is a bug here.
 	for name := range c.appended {
 		if _, ok := c.edits[name]; !ok {
-			c.edits[name] = nil
+			panic("schema: " + name + " gains copies but no dispatch")
 		}
 	}
 }

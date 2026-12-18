@@ -100,6 +100,15 @@ func Pad(string, int) string {
 	return "x"
 }
 
+func Sum(xs ...int) int {
+	total := 0
+	for _, x := range xs {
+		total += x
+	}
+
+	return total * 1
+}
+
 func Both(_, _ int) int {
 	return 101 + 2
 }
