@@ -120,6 +120,8 @@ func (b *Bench) layChunks(pending []assignment, guards map[string]guardFacts) ([
 	if err != nil {
 		return nil, pending
 	}
+	// read holds each directory's files once, however many closures it is in.
+	read := map[string]map[string][]byte{}
 
 	for _, name := range order {
 		group := grouped[name]
@@ -131,11 +133,23 @@ func (b *Bench) layChunks(pending []assignment, guards map[string]guardFacts) ([
 		}
 
 		if reason := reachesOutside(sources); reason != "" {
-			fmt.Fprintf(b.notes, "  the tests of %s %s, which a shared build cannot show them mutated, so each defect there gets a build of its own\n", name, reason)
+			b.note("  the tests of %s %s, which a shared build cannot show them mutated, so each defect there gets a build of its own\n", name, reason)
 			standalone = append(standalone, group...)
 
 			continue
 		}
+
+		// The schema judges whether anything the tests run reads function names off the stack, and a
+		// helper doing so can sit in any package the test binary links. Those packages' files are
+		// handed over to be read, never written; one that cannot be read leaves the package unjudged,
+		// so it gets no shared build at all.
+		linked, judged := b.linkedSources(name, read)
+		if !judged {
+			standalone = append(standalone, group...)
+
+			continue
+		}
+		maps.Copy(sources, linked)
 
 		// Only what the type check is sure compiles may share a build; the rest stay as they were.
 		eligible := group[:0:0]
@@ -155,7 +169,7 @@ func (b *Bench) layChunks(pending []assignment, guards map[string]guardFacts) ([
 
 		layout := schema.Lay(sources, mutants)
 		if layout.CopiesRefused != "" {
-			fmt.Fprintf(b.notes, "  %s reads function names off the call stack (%s), which a copy of a function would change, so only its conditions share a build\n", name, layout.CopiesRefused)
+			b.note("  %s reads function names off the call stack (%s), which a copy of a function would change, so only its conditions share a build\n", name, layout.CopiesRefused)
 		}
 		for _, index := range layout.Standalone {
 			standalone = append(standalone, group[index])
@@ -195,6 +209,36 @@ func (b *Bench) layChunks(pending []assignment, guards map[string]guardFacts) ([
 	}
 
 	return chunks, append(confirming, standalone...)
+}
+
+// linkedSources reads the files of every other package of the module that a package's test binary
+// links, keyed as packageSources keys them, and reports false when they cannot all be read. With no
+// reacher it has nothing to add; with one that does not know the package, nothing can be judged.
+func (b *Bench) linkedSources(packageDir string, read map[string]map[string][]byte) (map[string][]byte, bool) {
+	linked := map[string][]byte{}
+	if b.reacher == nil {
+		return linked, true
+	}
+	closure, known := b.reacher.Reaches(packageDir)
+	if !known {
+		return linked, false
+	}
+	for _, other := range closure {
+		if other == packageDir {
+			continue
+		}
+		files, seen := read[other]
+		if !seen {
+			var err error
+			if files, err = packageSources(b.source, other); err != nil {
+				return linked, false
+			}
+			read[other] = files
+		}
+		maps.Copy(linked, files)
+	}
+
+	return linked, true
 }
 
 // packageSources reads every Go file in a package's directory, keyed by module-relative slash path.
@@ -499,7 +543,7 @@ func (b *Bench) chunkFailed(ctx context.Context, work *chunkWork, enqueue func(j
 		return
 	}
 
-	fmt.Fprintf(b.notes, "  %d mutants of %s could not share a build (%s); each is tried on its own\n",
+	b.note("  %d mutants of %s could not share a build (%s); each is tried on its own\n",
 		len(work.members), work.packageDir, firstLine(reason))
 
 	for _, member := range work.members {
@@ -842,7 +886,7 @@ func (b *Bench) prepareChunks(scratch string, toolchain *Toolchain) error {
 
 	tool, err := resolveTestToJSON(b.source, directory, toolchain.environment())
 	if err != nil {
-		fmt.Fprintf(b.notes, "could not find the toolchain's test2json, so every mutant gets a build of its own: %v\n", err)
+		b.note("could not find the toolchain's test2json, so every mutant gets a build of its own: %v\n", err)
 		b.chunkRunner = nil
 
 		return nil

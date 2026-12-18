@@ -490,3 +490,65 @@ func TestWhatGoEnvWroteReachesEveryGoCommand(t *testing.T) {
 		t.Errorf("a chunk's run must be given the -short go test would forward, got %v", got)
 	}
 }
+
+// stubReacher answers Reaches from a fixed map, and knows nothing else.
+type stubReacher map[string][]string
+
+func (s stubReacher) Reaches(packageDir string) ([]string, bool) {
+	closure, known := s[packageDir]
+
+	return closure, known
+}
+
+// TestAHelperElsewhereThatReadsNamesTurnsCopiesOff covers the one way a copy hides a survivor that
+// nothing in its own package shows: a helper in another package of the module that names its caller
+// off the stack. The copy's name differs from the original's, so a test asserting the name kills
+// every copied defect that its own build leaves alive. The packages a test binary links are judged
+// with it, and one whose links cannot be told gets no shared build at all.
+func TestAHelperElsewhereThatReadsNamesTurnsCopiesOff(t *testing.T) {
+	const source = "package subject\n\nimport \"example/where\"\n\nfunc Foo(x int) (string, int) {\n\ts := where.Name()\n\tx += 1\n\n\treturn s, x\n}\n"
+	root := realModule(t, "subject", map[string]string{"subject.go": source})
+	if err := os.MkdirAll(filepath.Join(root, "where"), 0o750); err != nil {
+		t.Fatalf("creating the helper must succeed, got error: %v", err)
+	}
+	helper := "package where\n\nimport \"runtime\"\n\nfunc Name() string {\n\tpc, _, _, _ := runtime.Caller(1)\n\n\treturn runtime.FuncForPC(pc).Name()\n}\n"
+	if err := os.WriteFile(filepath.Join(root, "where", "where.go"), []byte(helper), 0o600); err != nil {
+		t.Fatalf("writing the helper must succeed, got error: %v", err)
+	}
+	pending := func() []assignment {
+		var all []assignment
+		for _, replacement := range []string{"-=", "*=", "/=", "%="} {
+			all = append(all, assignment{
+				index:    len(all),
+				compiles: true,
+				mutant: mutant.Mutant{
+					Site:        mutant.Site{Package: "subject", File: "subject/subject.go", Offset: strings.Index(source, "+="), Length: 2},
+					Operator:    "arithmetic",
+					Original:    "+=",
+					Replacement: replacement,
+				},
+			})
+		}
+
+		return all
+	}
+
+	for _, next := range []struct {
+		name    string
+		reacher Reacher
+		shared  bool
+	}{
+		{"linking the helper", stubReacher{"subject": {"subject", "where"}}, false},
+		{"links unknown", stubReacher{}, false},
+		{"linking nothing else", stubReacher{"subject": {"subject"}}, true},
+	} {
+		notes := &bytes.Buffer{}
+		bench := &Bench{source: root, chunkRunner: &scriptedChunkRunner{}, notes: notes, reacher: next.reacher}
+
+		chunks, standalone := bench.layChunks(pending(), map[string]guardFacts{})
+
+		if shared := len(chunks) > 0; shared != next.shared {
+			t.Errorf("%s: shared a build %v, want %v (standalone %d, notes %q)", next.name, shared, next.shared, len(standalone), notes.String())
+		}
+	}
+}

@@ -366,6 +366,10 @@ dependency graph, so earlier sweeps' trial output was never evicted (28.8 GiB ag
 budget on the author's machine). It now keeps what the sweep read. Phase 4 (b) statement-level and
 (c) function-copy tiers were built later as one; see below.
 
+A review board (toolchain, soundness, concurrency, benchmarking) found one wrong-verdict bug in shared
+builds — one mutant number switched on defects in two linked packages — and several smaller ones;
+each was reproduced or pinned by a test before it was fixed.
+
 ## Phase 4(c) as built: function copies, and shared builds checked package by package
 
 Replanned on 2026-12-18 after measuring this module: 2328 of 5618 defects (41%) still had a build of
@@ -414,14 +418,17 @@ separate 1 MiB from 4 MiB. 1 MiB is a reversible default: past it, compile memor
 the cost of a chunk that falls back keep growing. Settling it takes five interleaved runs per setting
 on a quiet machine.
 
-A review board (Go toolchain, soundness, concurrency, benchmarking method) found one wrong verdict.
-A callee that reads its caller's name off the stack saw the copy's name, so defects their own builds
-leave alive were reported killed, and the per-chunk sample missed it. A package whose code or tests
-read names or frames off the stack now gets no copies. Smaller findings fixed: two blank parameters
-in one field, test helpers, positions under an existing `//line`, and a check run against trials that
-a stop had killed. An initialisation cycle that only the union of several copies forms makes a chunk
-fall back, which costs speed and is left as is.
-
-A review board (toolchain, soundness, concurrency, benchmarking) found one wrong-verdict bug in shared
-builds — one mutant number switched on defects in two linked packages — and several smaller ones;
-each was reproduced or pinned by a test before it was fixed.
+A review board for this phase (Go toolchain, soundness, concurrency, benchmarking method), in two
+rounds, found one wrong verdict. A callee that reads its caller's name off the stack saw the copy's
+name, so defects their own builds leave alive were reported killed, and the per-chunk sample missed
+it. Round one closed it for the package itself; round two showed the same through a helper in another
+package of the module, caught in its reproduction only because a sampled confirmation happened to
+land on it. Copies are now refused for a package when any file it, its tests or any module package
+its test binary links mentions a way of reading names off the stack: the runtime's calls in any
+spelling, loggers' caller switches, stack-capturing error packages, leak checkers. What a library
+outside the module does unasked remains guarded only by the confirmations. Smaller findings fixed:
+two blank parameters in one field, test helpers, files with their own `//line` directives (their
+functions are no longer copied: no directive without a file name is right for all of them), notes
+written from several workers, and a check run against trials that a stop had killed. An
+initialisation cycle that only the union of several copies forms makes a chunk fall back, which costs
+speed and is left as is.

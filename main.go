@@ -397,12 +397,14 @@ evaluate exactly one version of itself, the defect's or the original, so a defec
 still runs it once. Any other defect gets a copy of its function with the defect applied, and the
 original hands every call to the copy while that defect is switched on, so recursion and every other
 caller reach it as in a build of its own. A copy reports the original's file and line, but runs under
-another name and one frame deeper, so a package whose code or tests read function names or frames off
-the call stack gets no copies at all, and says so. A defect outside a function body, in a plain init,
-in a test helper, in a function with a //go: directive or in one that recovers panics gets a build of
-its own. What this cannot see is a callee in another package that reads the stack — a logger that
-records the calling function, a leak checker started elsewhere — and only the confirming trials
-below stand against that.
+another name and one frame deeper, so a package gets no copies at all, and says so, when anything its
+test binary links from the module — its own code, its tests, any package of the module it imports —
+reads function names or frames off the call stack: the runtime's calls, a logger told to record its
+caller, an error package that captures stacks, a leak checker. A defect outside a function body, in a
+plain init, in a test helper, in a function with a //go: directive or in one that recovers panics,
+or in a file with line directives of its own, gets a build of its own. What this cannot see is a
+library outside the module reading the stack unasked, and only the confirming trials below stand
+against that.
 
 Two checks stand between that and a wrong verdict. Before anything is read from such a binary it is
 run with nothing switched on, and must run the package's tests exactly as the unmutated run did; a

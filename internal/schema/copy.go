@@ -5,7 +5,6 @@ import (
 	"go/ast"
 	"go/token"
 	"maps"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -68,9 +67,15 @@ func copyOf(entry *parsedFile, name string, source []byte, candidate mutant.Muta
 			return copied{}, false
 		}
 		from, to := tokens.Offset(declared.Pos()), tokens.Offset(declared.End())
-		// Where the file itself puts it, not where a line directive already in it says: the copy's own
-		// directive names no file, so it inherits the real one only if its line and column are real too.
-		position := tokens.PositionFor(declared.Pos(), false)
+		// A file with line directives of its own is left alone: the copy's directive names no file and
+		// inherits whichever one is in force where the copies are appended, which for a function
+		// above a directive is the wrong one. Naming the file outright would mean naming it as the
+		// compiler records it, which is the go command's business. Without directives, the
+		// position is the file's own.
+		if bytes.Contains(source, []byte("//line ")) || bytes.Contains(source, []byte("/*line ")) {
+			return copied{}, false
+		}
+		position := tokens.Position(declared.Pos())
 		if _, known := described[declared]; !known {
 			described[declared] = describe(declared, tokens, name, selector)
 		}
@@ -140,14 +145,22 @@ func copyable(declared *ast.FuncDecl) bool {
 // so code that reads either — the copied function, a helper it calls, a test, a leak checker — can
 // tell a copy from the defect's own build. A test asserting a name would then kill every copied
 // defect its own build leaves alive, and nothing in the copied function's body would say so. Judged
-// by text over every file, test files included, which errs towards no copies: that costs speed, and
-// the other way costs verdicts.
+// by text over every file given — the package's, its tests', and those of every package of the
+// module its test binary links — which errs towards no copies: that costs speed, and the other way
+// costs verdicts. The signs are the runtime's own calls in any spelling, the loggers' switches that
+// record the calling function, the error packages that capture a stack, and leak checkers. What a
+// library outside the module does unasked is not seen here.
 func readsFunctionNames(sources map[string][]byte) string {
-	signs := []string{"Caller(", "Callers(", "CallersFrames(", "FuncForPC(", ".Stack(", "PrintStack(", "goleak"}
+	signs := []string{
+		"Caller(", "Callers(", "CallersFrames(", "FuncForPC(", "runtime.Caller", ".Stack(", "PrintStack(",
+		`. "runtime"`, `. "runtime/debug"`,
+		"AddSource", "AddCaller", "ReportCaller",
+		`"github.com/pkg/errors"`, `"golang.org/x/xerrors"`, "goleak",
+	}
 	for _, name := range slices.Sorted(maps.Keys(sources)) {
 		for _, sign := range signs {
 			if bytes.Contains(sources[name], []byte(sign)) {
-				return path.Base(name) + " mentions " + strings.TrimSuffix(strings.TrimPrefix(sign, "."), "(")
+				return name + " mentions " + strings.TrimSuffix(strings.TrimPrefix(sign, "."), "(")
 			}
 		}
 	}

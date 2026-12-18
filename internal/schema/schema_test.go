@@ -430,3 +430,46 @@ func TestTheSelectorDeclaresThePackagesOwnName(t *testing.T) {
 		t.Errorf("the selector must read the directory's prefix, lib=, got:\n%s", selector)
 	}
 }
+
+// TestAFileWithLineDirectivesGetsNoCopies covers generated code such as a parser written by goyacc,
+// whose positions come from its own line directives. A copy's directive names no file and inherits
+// whichever is in force where copies are appended, which for a function above the file's directive
+// is the wrong one, so a panic or a log line from the copy would name a place the defect's own build
+// never would. Such a file's defects get a build of their own, and the file's conditions still share.
+func TestAFileWithLineDirectivesGetsNoCopies(t *testing.T) {
+	const source = "package subject\n\nfunc F(n int) int {\n\tn += 1\n\n\treturn n\n}\n\n//line gen.y:100\nfunc G(n int) bool {\n\treturn n > 1\n}\n"
+	mutants := []mutant.Mutant{
+		{Site: mutant.Site{Package: "subject", File: "subject/subject.go", Offset: strings.Index(source, "+="), Length: 2}, Replacement: "-="},
+		{Site: mutant.Site{Package: "subject", File: "subject/subject.go", Offset: strings.Index(source, ">"), Length: 1}, Replacement: ">="},
+	}
+
+	laid := Lay(map[string][]byte{"subject/subject.go": []byte(source)}, mutants)
+
+	if !slices.Equal(laid.Standalone, []int{0}) {
+		t.Errorf("the statement must get a build of its own, got standalone %v", laid.Standalone)
+	}
+	if len(laid.Chunks) != 1 || laid.Chunks[0].Copies != 0 {
+		t.Errorf("the condition must still be wrapped, and nothing copied, got %+v", laid.Chunks)
+	}
+}
+
+// TestEverySignOfReadingNamesTurnsCopiesOff covers the list readsFunctionNames looks for, one sign at
+// a time, each in a file of a linked package rather than the package itself: a logger told to record
+// its caller, an error package that captures stacks, a method value of the runtime's own call.
+func TestEverySignOfReadingNamesTurnsCopiesOff(t *testing.T) {
+	const source = "package subject\n\nfunc F(n int) int {\n\tn += 1\n\n\treturn n\n}\n"
+	defects := []mutant.Mutant{{Site: mutant.Site{Package: "subject", File: "subject/subject.go", Offset: strings.Index(source, "+="), Length: 2}, Replacement: "-="}}
+	for _, linked := range []string{
+		"package log\n\nimport \"log/slog\"\n\nvar options = slog.HandlerOptions{AddSource: true}\n",
+		"package log\n\nimport \"go.uber.org/zap\"\n\nvar logger, _ = zap.NewDevelopment(zap.AddCaller())\n",
+		"package log\n\nimport \"github.com/sirupsen/logrus\"\n\nfunc init() { logrus.SetReportCaller(true) }\n",
+		"package log\n\nimport \"github.com/pkg/errors\"\n\nvar failed = errors.New(\"x\")\n",
+		"package log\n\nimport \"runtime\"\n\nvar caller = runtime.Caller\n",
+		"package log\n\nimport . \"runtime/debug\"\n\nvar trace = Stack\n",
+	} {
+		laid := Lay(map[string][]byte{"subject/subject.go": []byte(source), "log/log.go": []byte(linked)}, defects)
+		if len(laid.Chunks) != 0 || laid.CopiesRefused == "" {
+			t.Errorf("linking this must turn copies off, got %d chunks:\n%s", len(laid.Chunks), linked)
+		}
+	}
+}

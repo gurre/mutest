@@ -107,8 +107,10 @@ type Layout struct {
 //
 // sources holds every Go file in the package's directory, keyed by module-relative slash path,
 // test files included: the selector must not collide with any name the package or its internal
-// tests declare. Every mutant must belong to the package. A file that does not parse leaves its
-// mutants standalone.
+// tests declare. It may also hold, keyed the same way, the files of every other package of the
+// module the package's test binary links; those are only read, to judge whether anything the tests
+// run reads function names off the stack. Every mutant must belong to the package. A file that does
+// not parse leaves its mutants standalone.
 //
 // Example:
 //

@@ -71,7 +71,12 @@ type Bench struct {
 	chunks string
 	// notes is where the bench says, as it happens, that it fell back from a faster path or found its
 	// paths disagreeing. A field rather than os.Stderr so a test can assert that nothing was said.
-	notes io.Writer
+	// Written only through note, which holds noting, since workers say things at the same time.
+	notes  io.Writer
+	noting sync.Mutex
+	// reacher names what each package's test binary links from the module, so a package is judged by
+	// what its tests can run and not by its own files alone. Nil judges a package by its own files.
+	reacher Reacher
 	// typechecker settles mutants that do not compile before any trial. Nil sends every one to a
 	// trial.
 	typechecker Typechecker
@@ -175,6 +180,25 @@ type Grouper interface {
 }
 
 var _ Grouper = dependency.Graph{}
+
+// Reacher names every package of the module a package's test binary links, and reports false when
+// it cannot say.
+//
+// Declared here, next to its only caller, for the one question shared builds need answered about
+// a package's neighbours: whether anything the tests run reads function names off the stack.
+type Reacher interface {
+	Reaches(packageDir string) ([]string, bool)
+}
+
+var _ Reacher = dependency.Graph{}
+
+// note says something to the reader, from whichever worker has something to say.
+func (b *Bench) note(format string, arguments ...any) {
+	b.noting.Lock()
+	defer b.noting.Unlock()
+
+	fmt.Fprintf(b.notes, format, arguments...)
+}
 
 // Typechecker says which mutants compile, so that no trial is spent finding out that one does not
 // and no chunk is built around one that does not.
@@ -395,6 +419,7 @@ func NewBench(ctx context.Context, options Options) (*Bench, error) {
 			bench.batch = 1
 		} else {
 			bench.grouping = graph
+			bench.reacher = graph
 		}
 	} else {
 		bench.batch = 1
@@ -438,7 +463,7 @@ func NewBench(ctx context.Context, options Options) (*Bench, error) {
 			if goErr != nil {
 				reason = goErr.Error()
 			}
-			fmt.Fprintf(bench.notes, "%s, so test binaries cannot be run directly and every mutant gets a build of its own\n", reason)
+			bench.note("%s, so test binaries cannot be run directly and every mutant gets a build of its own\n", reason)
 		} else {
 			bench.chunkRunner = toolchain
 		}
@@ -643,7 +668,7 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 	record := func(finished settledTrial, enqueue func(job)) {
 		landed := checks.land(finished, results, ctx.Err() != nil)
 		for _, note := range landed.notes {
-			fmt.Fprint(b.notes, note)
+			b.note("%s", note)
 		}
 		for _, result := range landed.final {
 			settled(result)
