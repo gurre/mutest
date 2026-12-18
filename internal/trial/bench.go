@@ -44,6 +44,10 @@ type Bench struct {
 	// packageUnderTest overrides which package's tests are run, for asking whether some other
 	// suite would notice a defect in this one.
 	packageUnderTest string
+	// probeBatch is how many packages at most share one probe. Nothing is mutated during a probe, so
+	// unlike a trial it needs no independence between them; only -against, which measures another
+	// package's coverage, keeps every probe to itself.
+	probeBatch int
 	// batch is how many mutants at most share one invocation of the tester. One is the old
 	// behaviour, and the only safe setting when nothing is known about what links what.
 	batch int
@@ -310,8 +314,13 @@ func NewBench(ctx context.Context, options Options) (*Bench, error) {
 		budget:           options.Budget,
 		packageUnderTest: options.PackageUnderTest,
 		batch:            options.Batch,
+		probeBatch:       max(options.Batch, 1),
 		made:             []string{profiles, temporary},
 		keeper:           options.Keeper,
+	}
+
+	if options.PackageUnderTest != "" {
+		bench.probeBatch = 1
 	}
 
 	// Under -against every trial runs the same suite, so there is nothing to group and grouping
@@ -862,20 +871,28 @@ func describeBaselineFailure(baseline Baseline) string {
 	return "the package's tests already fail: " + strings.Join(baseline.Failed, ", ")
 }
 
-// probeAll runs each package's tests unmutated, one package per worker, across the module copies.
+// probeAll runs each package's tests unmutated across the module copies, several packages to an
+// invocation where it may.
 //
 // It happens before any trial so no copy is mutated while a baseline is being taken. A baseline
 // measured against a mutant would be measuring the defect rather than the tests.
+//
+// The packages are dealt into chunks no larger than probeBatch and no larger than an even share
+// across the workers, so a module with fewer packages than workers times the batch still keeps
+// every worker busy rather than handing two of them everything.
 func (b *Bench) probeAll(ctx context.Context, packages []string) map[string]Baseline {
 	baselines := map[string]Baseline{}
 	if b.prober == nil || len(packages) == 0 {
 		return baselines
 	}
 
+	share := (len(packages) + len(b.copies) - 1) / max(len(b.copies), 1)
+	size := min(max(b.probeBatch, 1), max(share, 1))
+
 	var mu sync.Mutex
 	var group sync.WaitGroup
 
-	queue := make(chan string)
+	queue := make(chan []string)
 
 	for _, moduleDir := range b.copies {
 		group.Add(1)
@@ -883,23 +900,35 @@ func (b *Bench) probeAll(ctx context.Context, packages []string) map[string]Base
 		go func(moduleDir string) {
 			defer group.Done()
 
-			for name := range queue {
-				baseline := b.prober.Probe(ctx, moduleDir, b.probeRequest(name))
+			for chunk := range queue {
+				requests := make([]ProbeRequest, 0, len(chunk))
+				for _, name := range chunk {
+					requests = append(requests, b.probeRequest(name))
+				}
+
+				found := b.prober.Probe(ctx, moduleDir, requests)
+				if len(found) != len(chunk) {
+					panic(fmt.Sprintf("a prober answered %d requests with %d baselines", len(chunk), len(found)))
+				}
 
 				mu.Lock()
-				baselines[name] = baseline
+				for index, name := range chunk {
+					baselines[name] = found[index]
+				}
 				mu.Unlock()
 
 				if b.announce != nil {
-					b.announce(name, baseline)
+					for index, name := range chunk {
+						b.announce(name, found[index])
+					}
 				}
 			}
 		}(moduleDir)
 	}
 
-	for _, name := range packages {
+	for start := 0; start < len(packages); start += size {
 		select {
-		case queue <- name:
+		case queue <- packages[start:min(start+size, len(packages))]:
 		case <-ctx.Done():
 			close(queue)
 			group.Wait()

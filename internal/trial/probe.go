@@ -63,13 +63,18 @@ type ProbeRequest struct {
 	ProfilePath string
 }
 
-// Prober runs one package's tests unmutated and reports what that says about them.
+// Prober runs packages' tests unmutated and reports what that says about each of them.
 //
 // Declared here, next to its only caller, so the bench depends on the answer it needs rather than
 // on a toolchain. It is separate from Tester rather than an addition to it: a trial asks whether
 // the tests noticed a defect, and this asks whether they are in a state to notice anything.
+//
+// It takes several requests because, as with a trial, starting the go command costs more than
+// running most packages' tests, and a whole module's probes are one invocation each otherwise. An
+// implementation returns one baseline per request, in order, and must not let one package's
+// result stand in for another's.
 type Prober interface {
-	Probe(ctx context.Context, moduleDir string, request ProbeRequest) Baseline
+	Probe(ctx context.Context, moduleDir string, requests []ProbeRequest) []Baseline
 }
 
 // BudgetedTester is a Tester that can be re-budgeted for one package.
@@ -84,15 +89,82 @@ type BudgetedTester interface {
 
 var _ Prober = Toolchain{}
 
-// Probe runs a package's tests unmutated, with coverage.
+// Probe runs packages' tests unmutated, with coverage, in one invocation where it can.
+//
+// Several packages share an invocation and one merged profile; nothing is mutated, so unlike a
+// trial no package can carry another's defect and none of them need be independent. A package
+// the shared invocation reached no verdict about, or whose coverage did not read, is probed again
+// on its own. That is what keeps a refusal — a nested module, a package the go command would not
+// load — from being blamed on its neighbours, and its own baseline from being one the batch
+// invented. A request under -against, which measures a package other than the one it tests, is
+// always probed alone.
 //
 // Example:
 //
-//	baseline := toolchain.Probe(ctx, moduleDir, trial.ProbeRequest{
+//	baselines := toolchain.Probe(ctx, moduleDir, []trial.ProbeRequest{{
 //		TestPackage: "mutation",
 //		ProfilePath: filepath.Join(scratch, "mutation.cover"),
-//	})
-func (t Toolchain) Probe(ctx context.Context, moduleDir string, request ProbeRequest) Baseline {
+//	}})
+func (t Toolchain) Probe(ctx context.Context, moduleDir string, requests []ProbeRequest) []Baseline {
+	baselines := make([]Baseline, len(requests))
+
+	shareable := len(requests) > 1
+	for _, request := range requests {
+		if request.CoverPackage != "" && request.CoverPackage != request.TestPackage {
+			shareable = false
+		}
+	}
+	if !shareable {
+		for index, request := range requests {
+			baselines[index] = t.probeAlone(ctx, moduleDir, request)
+		}
+
+		return baselines
+	}
+
+	packages := make([]string, 0, len(requests))
+	for _, request := range requests {
+		packages = append(packages, request.TestPackage)
+	}
+	profilePath := requests[0].ProfilePath
+	reports, elapsed, _ := t.execute(ctx, moduleDir, packages, "-coverprofile", profilePath)
+
+	// Read at most once, and only if some member needs it.
+	var profile struct {
+		read   bool
+		parsed coverage.Profile
+		err    error
+	}
+
+	for index, request := range requests {
+		report, reported := reports[request.TestPackage]
+		if !reported {
+			baselines[index] = t.probeAlone(ctx, moduleDir, request)
+
+			continue
+		}
+
+		baseline := baselineFrom(moduleDir, request, report, elapsed, "")
+		if measurable(baseline) {
+			if !profile.read {
+				profile.read = true
+				profile.parsed, profile.err = readProfile(moduleDir, profilePath)
+			}
+			if profile.err != nil {
+				baselines[index] = t.probeAlone(ctx, moduleDir, request)
+
+				continue
+			}
+			baseline.Coverage = profile.parsed
+		}
+		baselines[index] = baseline
+	}
+
+	return baselines
+}
+
+// probeAlone runs one package's tests unmutated, with coverage, in an invocation of its own.
+func (t Toolchain) probeAlone(ctx context.Context, moduleDir string, request ProbeRequest) Baseline {
 	extra := []string{"-coverprofile", request.ProfilePath}
 	// Under -against the tests that run belong to another package, and go test would otherwise
 	// measure that package's own lines rather than the ones about to be mutated.
@@ -111,11 +183,29 @@ func (t Toolchain) Probe(ctx context.Context, moduleDir string, request ProbeReq
 	// invocation rather than reporting on the code. Recording why keeps "the harness could not ask"
 	// from being reported as "the tests were already failing", which is the caller's suite being
 	// blamed for the harness's own configuration.
-	var toolchainFailure string
-	if !reported && diagnostic != "" {
+	toolchainFailure := ""
+	if !reported {
 		toolchainFailure = diagnostic
 	}
 
+	baseline := baselineFrom(moduleDir, request, report, elapsed, toolchainFailure)
+	if !measurable(baseline) {
+		return baseline
+	}
+
+	profile, err := readProfile(moduleDir, request.ProfilePath)
+	if err != nil {
+		baseline.CoverageUnavailable = err.Error()
+
+		return baseline
+	}
+	baseline.Coverage = profile
+
+	return baseline
+}
+
+// baselineFrom is what one package's report says, before its coverage is read.
+func baselineFrom(moduleDir string, request ProbeRequest, report Report, elapsed time.Duration, toolchainFailure string) Baseline {
 	// Asked for coverage, the go command stops printing "[no test files]" and prints a coverage
 	// line instead, so the stream alone cannot answer this. The directory can, and it is the fact
 	// the outcome is really about — a package with no test file needs one written, and saying so
@@ -135,22 +225,14 @@ func (t Toolchain) Probe(ctx context.Context, moduleDir string, request ProbeReq
 		duration = elapsed
 	}
 
-	baseline := Baseline{Report: report, Duration: duration, ToolchainFailure: toolchainFailure}
-	// Neither is a fault worth reporting: a package with no tests writes no profile, and one that
-	// failed to build is already unmeasurable for a better reason.
-	if report.NoTestFiles || report.CompileFailed || !report.Passed {
-		return baseline
-	}
+	return Baseline{Report: report, Duration: duration, ToolchainFailure: toolchainFailure}
+}
 
-	profile, err := readProfile(moduleDir, request.ProfilePath)
-	if err != nil {
-		baseline.CoverageUnavailable = err.Error()
-
-		return baseline
-	}
-	baseline.Coverage = profile
-
-	return baseline
+// measurable reports whether a baseline's coverage is worth reading. Neither alternative is a fault
+// worth reporting: a package with no tests writes no profile, and one that failed to build or whose
+// tests fail is already unmeasurable for a better reason.
+func measurable(baseline Baseline) bool {
+	return !baseline.NoTestFiles && !baseline.CompileFailed && baseline.Passed
 }
 
 // hasTestFiles reports whether a package directory holds any test file at all.

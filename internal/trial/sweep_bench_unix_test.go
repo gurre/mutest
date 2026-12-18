@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gurre/mutest/internal/dependency"
 	"github.com/gurre/mutest/internal/mutant"
 )
 
@@ -110,10 +109,11 @@ type sweepMeter struct {
 
 	cache string
 
-	probes      int
-	probeWall   time.Duration
-	invocations int
-	testElapsed time.Duration
+	probes           int
+	probeWall        time.Duration
+	probeInvocations int
+	invocations      int
+	testElapsed      time.Duration
 	// overhead is, per invocation, its wall clock less the longest any one package's tests ran:
 	// what starting the go command and building cost. Packages in one invocation run side by side,
 	// so subtracting the sum of their times would count the same seconds more than once.
@@ -177,17 +177,18 @@ func (t meteredToolchain) WithBudget(budget time.Duration) Tester {
 	return t
 }
 
-func (t meteredToolchain) Probe(ctx context.Context, moduleDir string, request ProbeRequest) Baseline {
+func (t meteredToolchain) Probe(ctx context.Context, moduleDir string, requests []ProbeRequest) []Baseline {
 	started := time.Now()
-	baseline := t.toolchain.Probe(ctx, moduleDir, request)
+	baselines := t.toolchain.Probe(ctx, moduleDir, requests)
 
 	t.meter.mu.Lock()
 	defer t.meter.mu.Unlock()
 
-	t.meter.probes++
+	t.meter.probes += len(requests)
+	t.meter.probeInvocations++
 	t.meter.probeWall += time.Since(started)
 
-	return baseline
+	return baselines
 }
 
 // sweepCost is the totals across a benchmark's iterations.
@@ -198,6 +199,7 @@ type sweepCost struct {
 	cpu           time.Duration
 	trialCPU      time.Duration
 	probes        int
+	probeCalls    int
 	probeWall     time.Duration
 	invocations   int
 	testElapsed   time.Duration
@@ -235,7 +237,7 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 			Source:      root,
 			Scratch:     b.TempDir(),
 			Width:       width,
-			Batch:       1,
+			Batch:       defaultBenchBatch,
 			Environment: []string{"GOCACHE=" + cache},
 			Tester:      metered,
 			Prober:      metered,
@@ -243,13 +245,6 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 		if err != nil {
 			b.Fatalf("preparing the bench must succeed, got error: %v", err)
 		}
-		// The bench is given a substituted tester, so it does not read the module's graph on its
-		// own; this is the same call it makes for the real toolchain, timed as part of setup.
-		graph, err := dependency.Load(root, []string{"GOCACHE=" + cache})
-		if err != nil {
-			b.Fatalf("reading the fixture's dependency graph must succeed, got error: %v", err)
-		}
-		bench.batch, bench.grouping = defaultBenchBatch, graph
 		setup := time.Since(started)
 
 		results, _ := bench.Run(context.Background(), mutants, nil)
@@ -278,6 +273,7 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 			cpu:           cpu,
 			trialCPU:      trialCPU,
 			probes:        meter.probes,
+			probeCalls:    meter.probeInvocations,
 			probeWall:     meter.probeWall,
 			invocations:   meter.invocations,
 			testElapsed:   meter.testElapsed,
@@ -306,6 +302,7 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 		total.cpu += cost.cpu
 		total.trialCPU += cost.trialCPU
 		total.probes += cost.probes
+		total.probeCalls += cost.probeCalls
 		total.probeWall += cost.probeWall
 		total.invocations += cost.invocations
 		total.testElapsed += cost.testElapsed
@@ -328,6 +325,7 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 	b.ReportMetric(milliseconds(total.setup)/float64(b.N), "setup-ms")
 	if total.probes > 0 {
 		b.ReportMetric(milliseconds(total.probeWall)/float64(total.probes), "probe-ms/package")
+		b.ReportMetric(float64(total.probeCalls)/float64(total.probes), "probe-invocations/package")
 	}
 }
 

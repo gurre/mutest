@@ -221,7 +221,7 @@ func commandLine(options *settings) *flag.FlagSet {
 	set.DurationVar(&options.budget, "budget", 2*time.Minute, "how long one package's tests may run before the mutant counts as caught by a hang")
 	set.DurationVar(&options.limit, "limit", 0, "stop the whole sweep after this long and report what finished; unfinished defects are untried, and the exit status is non-zero; 0 means no limit")
 	set.StringVar(&options.results, "results", "", "write the full result set here as JSON, and each verdict to the same path plus \"l\" as it lands")
-	set.IntVar(&options.batch, "batch", defaultBatch, "how many mutants share one invocation of the go command; 1 gives each its own")
+	set.IntVar(&options.batch, "batch", defaultBatch, "how many mutants, or unmutated packages, share one invocation of the go command; 1 gives each its own")
 	set.StringVar(&options.against, "against", "", "run this package's tests for every mutant, instead of the mutant's own package")
 	set.BoolVar(&options.cool, "cool", false, "run gently enough to keep a laptop's fans off: a quarter of the cores unless the worker count is given, at the lowest scheduling priority; it takes longer, so pair it with -limit")
 	set.BoolVar(&options.why, "why", false, "print the reasoning behind the defaults, which -h leaves out to stay short")
@@ -363,7 +363,9 @@ sweep from one that still has twenty minutes to run.
 Before mutating a package, its tests are run once unchanged. That run says whether there are tests,
 whether they pass, which of them skipped, and which lines they reach — so a package whose suite is
 already red is reported rather than scored, and a mutant nothing runs is reported without spending
-a test run to confirm it.
+a test run to confirm it. Nothing is mutated yet, so up to -batch packages share one of those runs
+whether or not they link each other; one the go command reaches no verdict about is run again on
+its own, so a refusal is never blamed on its neighbours.
 
 Several defects are tried in one invocation of the go command. Almost none of a trial is running
 tests — a package's suite is usually quick, and starting the go command and working out what to do

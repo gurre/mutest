@@ -2,6 +2,7 @@ package trial
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,17 +20,25 @@ type recordingProber struct {
 	mu       sync.Mutex
 	baseline Baseline
 	asked    []ProbeRequest
+	// invocations is how many times Probe was called, however many requests each carried.
+	invocations int
 }
 
 var _ Prober = (*recordingProber)(nil)
 
-func (r *recordingProber) Probe(_ context.Context, _ string, request ProbeRequest) Baseline {
+func (r *recordingProber) Probe(_ context.Context, _ string, requests []ProbeRequest) []Baseline {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.asked = append(r.asked, request)
+	r.asked = append(r.asked, requests...)
+	r.invocations++
 
-	return r.baseline
+	baselines := make([]Baseline, 0, len(requests))
+	for range requests {
+		baselines = append(baselines, r.baseline)
+	}
+
+	return baselines
 }
 
 // profileOf parses a coverage profile for the throwaway module the bench tests use, whose module
@@ -369,7 +378,7 @@ func TestAProbeOfAModuleThatDoesNotVendorItsDependenciesStillRuns(t *testing.T) 
 	write("subject/subject.go", "package subject\n\nimport \"example.com/dep\"\n\nfunc Double(n int) int {\n\treturn dep.Twice(n)\n}\n")
 	write("subject/subject_test.go", "package subject\n\nimport \"testing\"\n\nfunc TestDouble(t *testing.T) {\n\tif Double(2) != 4 {\n\t\tt.Fatal(\"two doubled is four\")\n\t}\n}\n")
 
-	baseline := Toolchain{}.Probe(context.Background(), root, ProbeRequest{
+	baseline := Toolchain{}.probeAlone(context.Background(), root, ProbeRequest{
 		TestPackage: "subject",
 		ProfilePath: filepath.Join(t.TempDir(), "subject.cover"),
 	})
@@ -411,7 +420,7 @@ func TestAProbeSaysWhenTheGoCommandRefusedTheInvocationRatherThanBlamingTheTests
 	write("subject/subject.go", "package subject\n\nfunc Double(n int) int {\n\treturn n * 2\n}\n")
 	write("subject/subject_test.go", "package subject\n\nimport \"testing\"\n\nfunc TestDouble(t *testing.T) {\n\tif Double(2) != 4 {\n\t\tt.Fatal(\"two doubled is four\")\n\t}\n}\n")
 
-	baseline := Toolchain{}.Probe(context.Background(), root, ProbeRequest{
+	baseline := Toolchain{}.probeAlone(context.Background(), root, ProbeRequest{
 		TestPackage: "subject",
 		ProfilePath: filepath.Join(t.TempDir(), "subject.cover"),
 	})
@@ -433,7 +442,7 @@ func TestAProbeOfARealPackageWithNoTestsSaysSo(t *testing.T) {
 		"subject.go": "package subject\n\nfunc Double(n int) int {\n\treturn n * 2\n}\n",
 	})
 
-	baseline := Toolchain{}.Probe(context.Background(), root, ProbeRequest{
+	baseline := Toolchain{}.probeAlone(context.Background(), root, ProbeRequest{
 		TestPackage: "subject",
 		ProfilePath: filepath.Join(t.TempDir(), "subject.cover"),
 	})
@@ -454,7 +463,7 @@ func TestAPackageWhoseTestsAreAllBehindABuildTagIsNotCalledUntested(t *testing.T
 		"subject_test.go": "//go:build integration\n\npackage subject\n\nimport \"testing\"\n\nfunc TestDouble(t *testing.T) {\n\tif Double(2) != 4 {\n\t\tt.Fatal(\"two doubled is four\")\n\t}\n}\n",
 	})
 
-	baseline := Toolchain{}.Probe(context.Background(), root, ProbeRequest{
+	baseline := Toolchain{}.probeAlone(context.Background(), root, ProbeRequest{
 		TestPackage: "subject",
 		ProfilePath: filepath.Join(t.TempDir(), "subject.cover"),
 	})
@@ -487,7 +496,7 @@ func TestAProbeOfARealPackageComesBackWithItsCoverage(t *testing.T) {
 		t.Fatalf("writing the test must succeed, got error: %v", err)
 	}
 
-	baseline := Toolchain{}.Probe(context.Background(), root, ProbeRequest{
+	baseline := Toolchain{}.probeAlone(context.Background(), root, ProbeRequest{
 		TestPackage: "subject",
 		ProfilePath: filepath.Join(t.TempDir(), "subject.cover"),
 	})
@@ -601,12 +610,171 @@ func TestAPackageOnlyVetObjectsToIsMeasuredRatherThanCalledBroken(t *testing.T) 
 		"subject_test.go": "package subject\n\nimport \"testing\"\n\nfunc TestLabel(t *testing.T) {\n\tif Label(\"x\") == \"\" {\n\t\tt.Fatal(\"a label is never empty\")\n\t}\n}\n",
 	})
 
-	baseline := Toolchain{}.Probe(context.Background(), root, ProbeRequest{
+	baseline := Toolchain{}.probeAlone(context.Background(), root, ProbeRequest{
 		TestPackage: "subject",
 		ProfilePath: filepath.Join(t.TempDir(), "subject.cover"),
 	})
 
 	if baseline.CompileFailed || !baseline.Passed {
 		t.Errorf("a package that compiles and passes must be measurable whatever vet thinks of it, got compile failed %v passed %v", baseline.CompileFailed, baseline.Passed)
+	}
+}
+
+// TestProbesShareAnInvocationExceptUnderAgainst covers how the bench deals packages into probes.
+// Several packages sharing one invocation is the whole saving on a whole-module sweep, and under
+// -against it must not happen: each probe there measures a different package's coverage of the
+// same suite, which one shared invocation cannot express.
+func TestProbesShareAnInvocationExceptUnderAgainst(t *testing.T) {
+	names := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta"}
+	mutants := make([]mutant.Mutant, 0, len(names))
+	for _, name := range names {
+		mutants = append(mutants, mutantIn(name))
+	}
+
+	for _, against := range []string{"", "elsewhere"} {
+		prober := &recordingProber{baseline: Baseline{Report: Report{Passed: true}}}
+		bench, err := NewBench(context.Background(), Options{
+			Source:           moduleOf(t, "package source\n", names...),
+			Scratch:          t.TempDir(),
+			Width:            2,
+			Batch:            8,
+			PackageUnderTest: against,
+			Tester:           &recordingTester{report: Report{Passed: true}},
+			Prober:           prober,
+		})
+		if err != nil {
+			t.Fatalf("preparing the bench must succeed, got error: %v", err)
+		}
+
+		bench.Run(context.Background(), mutants, nil)
+		_ = bench.Close()
+
+		if len(prober.asked) != len(names) {
+			t.Fatalf("against %q: every package must be probed once, got %d requests", against, len(prober.asked))
+		}
+		// Six packages over two workers: two invocations of three, which keeps both workers busy.
+		want := 2
+		if against != "" {
+			want = len(names)
+		}
+		if prober.invocations != want {
+			t.Errorf("against %q: six packages must take %d probe invocations, got %d", against, want, prober.invocations)
+		}
+	}
+}
+
+// TestABatchedProbeSaysWhatProbingEachPackageAloneSays covers the real go command's side of
+// sharing a probe. Every shape a package's baseline can take is in one module — passing with
+// partial coverage, failing, no test files, not building, every test skipped, and a nested module
+// the go command refuses — and probing them all at once must give each the baseline it gets on
+// its own. A difference is one package's state reported against another, which settles every
+// mutant there under the wrong verdict.
+func TestABatchedProbeSaysWhatProbingEachPackageAloneSays(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the go command")
+	}
+
+	root := t.TempDir()
+	write := func(path, body string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatalf("creating the directory for %s must succeed, got error: %v", path, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatalf("writing %s must succeed, got error: %v", path, err)
+		}
+	}
+	const reachedHalf = "package %s\n\nfunc F(n int) int {\n\tif n > 0 {\n\t\treturn 1\n\t}\n\n\treturn 2\n}\n"
+	write("go.mod", "module example\n\ngo 1.23\n")
+	write("passing/passing.go", fmt.Sprintf(reachedHalf, "passing"))
+	write("passing/passing_test.go", "package passing\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) {\n\tif F(1) != 1 {\n\t\tt.Fatal(\"one\")\n\t}\n}\n")
+	write("failing/failing.go", fmt.Sprintf(reachedHalf, "failing"))
+	write("failing/failing_test.go", "package failing\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) {\n\tt.Fatal(\"always\")\n}\n")
+	write("untested/untested.go", fmt.Sprintf(reachedHalf, "untested"))
+	write("broken/broken.go", "package broken\n\nfunc F() int {\n\treturn missing\n}\n")
+	write("broken/broken_test.go", "package broken\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) {}\n")
+	write("skipping/skipping.go", fmt.Sprintf(reachedHalf, "skipping"))
+	write("skipping/skipping_test.go", "package skipping\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) {\n\tt.Skip(\"not here\")\n}\n")
+	write("nested/go.mod", "module example/nested\n\ngo 1.23\n")
+	write("nested/nested.go", fmt.Sprintf(reachedHalf, "nested"))
+	write("nested/nested_test.go", "package nested\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) {}\n")
+
+	names := []string{"passing", "failing", "untested", "broken", "skipping", "nested"}
+	profiles := t.TempDir()
+	requests := make([]ProbeRequest, 0, len(names))
+	for _, name := range names {
+		requests = append(requests, ProbeRequest{TestPackage: name, ProfilePath: filepath.Join(profiles, name+".cover")})
+	}
+
+	batched := Toolchain{}.Probe(context.Background(), root, requests)
+
+	if len(batched) != len(requests) {
+		t.Fatalf("got %d baselines for %d requests", len(batched), len(requests))
+	}
+	for index, request := range requests {
+		alone := Toolchain{}.probeAlone(context.Background(), root, request)
+		got := batched[index]
+
+		if fmt.Sprint(got.Failed, got.Tests, got.Skipped, got.CompileFailed, got.NoTestFiles, got.Passed, got.TimedOut, got.ToolchainFailure != "", got.CoverageUnavailable) !=
+			fmt.Sprint(alone.Failed, alone.Tests, alone.Skipped, alone.CompileFailed, alone.NoTestFiles, alone.Passed, alone.TimedOut, alone.ToolchainFailure != "", alone.CoverageUnavailable) {
+			t.Errorf("%s: batched %+v\n alone %+v", request.TestPackage, got, alone)
+		}
+		file := request.TestPackage + "/" + request.TestPackage + ".go"
+		for line := 1; line <= 9; line++ {
+			if got.Coverage.Reaches(file, line, 2) != alone.Coverage.Reaches(file, line, 2) {
+				t.Errorf("%s: line %d reached %v batched and %v alone", request.TestPackage, line, got.Coverage.Reaches(file, line, 2), alone.Coverage.Reaches(file, line, 2))
+			}
+		}
+	}
+
+	// The comparison above is only worth something if the shapes really differ.
+	if !batched[0].Passed || batched[0].Coverage.Reaches("passing/passing.go", 8, 2) {
+		t.Errorf("the passing package must pass with its second return unreached, got %+v", batched[0])
+	}
+	if batched[5].Passed {
+		t.Errorf("the nested module is one the go command will not test from here, and must not read as passing, got %+v", batched[5])
+	}
+}
+
+// TestABatchedProbeTheGoCommandRefusedCarriesTheRefusalForEveryMember covers the fallback a shared
+// probe needs. When the go command refuses a whole invocation before loading anything — here a
+// vendor directory that disagrees with go.mod — no member gets a verdict and the reason is outside
+// the stream. Each member must still come back saying the go command could not run its tests,
+// rather than as a suite that was already failing, which is what a zero report reads as.
+func TestABatchedProbeTheGoCommandRefusedCarriesTheRefusalForEveryMember(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the go command")
+	}
+
+	root := realModule(t, "first", map[string]string{
+		"first.go":      "package first\n\nfunc One() int {\n\treturn 1\n}\n",
+		"first_test.go": "package first\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {}\n",
+	})
+	for path, body := range map[string]string{
+		"go.mod":                "module example\n\ngo 1.23\n\nrequire example.com/dep v1.0.0\n",
+		"vendor/modules.txt":    "# example.com/other v1.0.0\n## explicit; go 1.23\nexample.com/other\n",
+		"second/second.go":      "package second\n\nfunc Two() int {\n\treturn 2\n}\n",
+		"second/second_test.go": "package second\n\nimport \"testing\"\n\nfunc TestTwo(t *testing.T) {}\n",
+	} {
+		full := filepath.Join(root, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatalf("creating the directory for %s must succeed, got error: %v", path, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatalf("writing %s must succeed, got error: %v", path, err)
+		}
+	}
+
+	profiles := t.TempDir()
+	baselines := Toolchain{}.Probe(context.Background(), root, []ProbeRequest{
+		{TestPackage: "first", ProfilePath: filepath.Join(profiles, "first.cover")},
+		{TestPackage: "second", ProfilePath: filepath.Join(profiles, "second.cover")},
+	})
+
+	for index, baseline := range baselines {
+		if !strings.Contains(baseline.ToolchainFailure, "inconsistent vendoring") {
+			t.Errorf("member %d must carry the go command's refusal, got %q", index, baseline.ToolchainFailure)
+		}
 	}
 }

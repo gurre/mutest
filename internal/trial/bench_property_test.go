@@ -95,39 +95,48 @@ type scriptedProber struct {
 	mu        sync.Mutex
 	baselines map[string]Baseline
 	asked     map[string]int
+	// largest is the most requests one call carried.
+	largest int
 }
 
-func (s *scriptedProber) Probe(_ context.Context, _ string, request ProbeRequest) Baseline {
+func (s *scriptedProber) Probe(_ context.Context, _ string, requests []ProbeRequest) []Baseline {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.asked[request.TestPackage]++
+	s.largest = max(s.largest, len(requests))
+	baselines := make([]Baseline, 0, len(requests))
+	for _, request := range requests {
+		s.asked[request.TestPackage]++
+		baselines = append(baselines, s.baselines[request.TestPackage])
+	}
 
-	return s.baselines[request.TestPackage]
+	return baselines
 }
 
 // runScenario is one generated sweep.
 type runScenario struct {
-	packages  []string
-	mutants   []mutant.Mutant
-	baselines map[string]Baseline
-	reports   map[string]Report
-	width     int
-	batch     int
-	grouping  Grouper
-	cancelAt  int
+	packages   []string
+	mutants    []mutant.Mutant
+	baselines  map[string]Baseline
+	reports    map[string]Report
+	width      int
+	batch      int
+	probeBatch int
+	grouping   Grouper
+	cancelAt   int
 }
 
 // drawRunScenario draws packages, mutants that may or may not fit their file, a baseline and a
 // trial report per package, a width, a batch size, a linking mode and whether to interrupt.
 func drawRunScenario(t *rapid.T) runScenario {
 	scenario := runScenario{
-		packages:  rapid.SliceOfNDistinct(rapid.SampledFrom(runPackageNames), 1, len(runPackageNames), rapid.ID[string]).Draw(t, "packages"),
-		baselines: map[string]Baseline{},
-		reports:   map[string]Report{},
-		width:     rapid.IntRange(1, 3).Draw(t, "width"),
-		batch:     rapid.IntRange(1, 4).Draw(t, "batch"),
-		cancelAt:  rapid.IntRange(0, 6).Draw(t, "cancel at invocation"),
+		packages:   rapid.SliceOfNDistinct(rapid.SampledFrom(runPackageNames), 1, len(runPackageNames), rapid.ID[string]).Draw(t, "packages"),
+		baselines:  map[string]Baseline{},
+		reports:    map[string]Report{},
+		width:      rapid.IntRange(1, 3).Draw(t, "width"),
+		batch:      rapid.IntRange(1, 4).Draw(t, "batch"),
+		probeBatch: rapid.IntRange(1, 4).Draw(t, "probe batch"),
+		cancelAt:   rapid.IntRange(0, 6).Draw(t, "cancel at invocation"),
 	}
 
 	for _, name := range scenario.packages {
@@ -280,7 +289,7 @@ func TestARunSettlesEveryMutantByTheRulesAndLeavesEveryCopyAsItFoundIt(t *testin
 			t.Fatalf("preparing the bench must succeed, got error: %v", err)
 		}
 		defer bench.Close()
-		bench.batch, bench.grouping = scenario.batch, scenario.grouping
+		bench.batch, bench.grouping, bench.probeBatch = scenario.batch, scenario.grouping, scenario.probeBatch
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -322,6 +331,9 @@ func TestARunSettlesEveryMutantByTheRulesAndLeavesEveryCopyAsItFoundIt(t *testin
 			if want := map[bool]int{true: 1}[mutated[name]]; prober.asked[name] != want {
 				t.Fatalf("%s was probed %d times, want %d", name, prober.asked[name], want)
 			}
+		}
+		if prober.largest > scenario.probeBatch {
+			t.Fatalf("a probe carried %d packages, more than the probe batch of %d", prober.largest, scenario.probeBatch)
 		}
 		if len(summaries) != len(mutated) {
 			t.Fatalf("got %d package summaries for %d mutated packages", len(summaries), len(mutated))
