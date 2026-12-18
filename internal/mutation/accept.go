@@ -37,9 +37,10 @@ const acceptPrefix = "//mutest:accept"
 var Operators = []string{
 	"conditional-boundary", "negate-conditional", "logical-connector",
 	"arithmetic", "bitwise", "shift", "increment", "remove-negation", "loop-control",
-	"guard-never", "guard-always", "error-swallow", "remove-statement", "remove-defer",
+	"guard-never", "guard-always", "case-empty", "error-swallow", "error-chain",
+	"remove-statement", "assign-drop", "remove-defer",
 	"struct-tag", "boolean-literal", "string-literal", "integer-literal", "float-literal",
-	"argument-swap", "context-detach", "append-nothing", "field-omit", "field-swap",
+	"argument-swap", "call-twin", "context-detach", "append-nothing", "field-omit", "field-swap",
 	"channel-buffer", "goroutine-inline", "select-default",
 }
 

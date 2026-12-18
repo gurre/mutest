@@ -8,8 +8,10 @@ package operators
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sort"
+	"strings"
 )
 
 const prefix = "slot_"
@@ -137,4 +139,26 @@ func mutable(count, limit int, mask uint, ok bool) int {
 	}
 
 	return total
+}
+
+var errNotFound = errors.New("not found")
+
+// record holds the operators for idiomatic error handling and state: a field write to drop, a switch
+// arm to empty beside one that only panics, a prefix check to mirror, a sentinel compared through any
+// wrapping, and a wrapped error to unwrap and to swallow.
+func (s *slot) record(key string, err error) error {
+	s.SortKey = key
+
+	switch {
+	case strings.HasPrefix(key, prefix):
+		s.Reserve++
+	default:
+		panic("unreachable")
+	}
+
+	if errors.Is(err, errNotFound) {
+		return fmt.Errorf("recording %s: %w", key, err)
+	}
+
+	return nil
 }

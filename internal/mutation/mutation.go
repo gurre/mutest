@@ -29,6 +29,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -429,6 +430,128 @@ func mutateFile(fileSet *token.FileSet, file *ast.File, source []byte, packageDi
 	// cannot be given a mutant that would not compile.
 	contextPackage, importsContext := importedName(file, "context")
 
+	// What this file calls the packages errors are made and inspected with. A call is only taken
+	// for fmt.Errorf or errors.Is when its receiver is the name the file imported that package as. A
+	// file that did not import one gets the empty name, which no receiver has, so nothing matches.
+	// What a name cannot tell apart is a local shadowing the import inside one block; the type check
+	// settles the mutant that makes as invalid before a trial runs.
+	fmtPackage, _ := importedName(file, "fmt")
+	errorsPackage, _ := importedName(file, "errors")
+	calls := func(call *ast.CallExpr, local string, names ...string) bool {
+		selector, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		receiver, ok := selector.X.(*ast.Ident)
+
+		return ok && receiver.Name == local && slices.Contains(names, selector.Sel.Name)
+	}
+
+	// twinsByName maps the name this file imports each mirrored package as to that package's
+	// mirror pairs, so call-twin can recognise strings.HasPrefix under whatever name it was given.
+	twinsByName := map[string]map[string]string{}
+	for path, twins := range packageTwins {
+		if local, ok := importedName(file, path); ok {
+			twinsByName[local] = twins
+		}
+	}
+	// importNames is every name this file calls an imported package by, so a package function is
+	// never taken for a method of the same name.
+	importNames := map[string]bool{}
+	for _, spec := range file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			continue
+		}
+		if local, ok := importedName(file, path); ok {
+			importNames[local] = true
+		}
+	}
+
+	// callTwin swaps a call for its mirror: the one that looks at the other end, rounds the other
+	// way or picks the other extreme.
+	//
+	// Every pair shares a signature, so the mutant compiles by construction, and every pair is a
+	// mistake that reads correctly: HasSuffix where HasPrefix was meant passes review because both
+	// look right, and a test that only checks a value matching at both ends cannot tell them apart.
+	callTwin := func(call *ast.CallExpr) {
+		switch fun := call.Fun.(type) {
+		case *ast.Ident:
+			// The builtins, which clamp: min where max was meant lets a value through a floor.
+			if twin, ok := builtinTwins[fun.Name]; ok && len(call.Args) > 0 {
+				record(fun.NamePos, len(fun.Name), "call-twin", twin)
+			}
+
+		case *ast.SelectorExpr:
+			if receiver, ok := fun.X.(*ast.Ident); ok {
+				if twins, imported := twinsByName[receiver.Name]; imported {
+					if twin, ok := twins[fun.Sel.Name]; ok {
+						record(fun.Sel.NamePos, len(fun.Sel.Name), "call-twin", twin)
+					}
+
+					return
+				}
+			}
+			// A method, on whatever value: time.Time is the one in the standard library, and a type
+			// of the module's own with both is asking the same question. A receiver with only one of
+			// the pair leaves a mutant the type check rejects before any trial runs.
+			//
+			// Not a function of an imported package, which shares the name and not the mirror:
+			// `<-time.After(d)` is how Go waits, and time has no Before to swap it for.
+			if receiver, ok := fun.X.(*ast.Ident); ok && importNames[receiver.Name] {
+				return
+			}
+			if twin, ok := methodTwins[fun.Sel.Name]; ok && len(call.Args) == 1 {
+				record(fun.Sel.NamePos, len(fun.Sel.Name), "call-twin", twin)
+			}
+		}
+	}
+
+	// unwrapComparison turns errors.Is(err, target) into err == target: the check that worked until
+	// somebody wrapped the error on its way up. A suite that only ever hands the sentinel over
+	// unwrapped passes either way, and that suite is the finding.
+	unwrapComparison := func(call *ast.CallExpr) {
+		if len(call.Args) != 2 || !calls(call, errorsPackage, "Is") {
+			return
+		}
+		// A context's Err returns its sentinel unwrapped, always, so the comparison answers the
+		// same and the mutant could only survive. Without types any Err() accessor looks the same,
+		// so a scanner's or a result set's is skipped too: a missed site, never a wrong one.
+		if errCall, ok := call.Args[0].(*ast.CallExpr); ok && len(errCall.Args) == 0 {
+			if selector, ok := errCall.Fun.(*ast.SelectorExpr); ok && selector.Sel.Name == "Err" {
+				return
+			}
+		}
+
+		err, _, errOK := span(call.Args[0])
+		target, _, targetOK := span(call.Args[1])
+		_, length, callOK := span(call)
+		if errOK && targetOK && callOK {
+			record(call.Pos(), length, "error-chain", "("+err+" == "+target+")")
+		}
+	}
+
+	// unwrapVerbs turns each %w in an fmt.Errorf format into %v. The message reads the same, and
+	// every errors.Is and errors.As above it stops finding what was wrapped — which only a test that
+	// asks for the cause through the wrapping notices.
+	unwrapVerbs := func(literal *ast.BasicLit) {
+		for index := 0; index+1 < len(literal.Value); index++ {
+			if literal.Value[index] != '%' {
+				continue
+			}
+
+			// A run of percent signs: pairs are literal percents, and only an odd one out starts a verb.
+			run := index
+			for run < len(literal.Value) && literal.Value[run] == '%' {
+				run++
+			}
+			if (run-index)%2 == 1 && run < len(literal.Value) && literal.Value[run] == 'w' {
+				record(literal.ValuePos+token.Pos(run-1), len("%w"), "error-chain", "%v")
+			}
+			index = run - 1
+		}
+	}
+
 	// swapArguments transposes two neighbouring arguments of a call.
 	//
 	// The mistake it names is the one a compiler cannot catch: a run of parameters that are all the
@@ -441,6 +564,13 @@ func mutateFile(fileSet *token.FileSet, file *ast.File, source []byte, packageDi
 	// identifier is exchanged for a bare identifier and a string for a string; swapping a string
 	// for a number produces a mutant that does not compile and buys a trial that proves nothing.
 	swapArguments := func(call *ast.CallExpr) {
+		// errors.Is(target, err) answers like errors.Is(err, target) for a sentinel that was never
+		// wrapped, and differently only once it was — which is the question error-chain asks
+		// directly. Swapping them here would spend a trial on a weaker version of it.
+		if calls(call, errorsPackage, "Is", "As") {
+			return
+		}
+
 		for index := 0; index+1 < len(call.Args); index++ {
 			left, right := call.Args[index], call.Args[index+1]
 			if !interchangeable(left, right) {
@@ -610,7 +740,7 @@ func mutateFile(fileSet *token.FileSet, file *ast.File, source []byte, packageDi
 				return true
 			}
 			for _, candidate := range binaryOperators[typed.Op] {
-				if candidate.operator == "negate-conditional" && isWholeGuard(parent, typed) {
+				if candidate.operator == "negate-conditional" && subsumedByForcedGuards(ancestors, parent, typed) {
 					continue
 				}
 				record(typed.OpPos, len(typed.Op.String()), candidate.operator, candidate.to.String())
@@ -619,6 +749,33 @@ func mutateFile(fileSet *token.FileSet, file *ast.File, source []byte, packageDi
 		case *ast.AssignStmt:
 			if candidate, ok := assignOperators[typed.Tok]; ok {
 				record(typed.TokPos, len(typed.Tok.String()), candidate.operator, candidate.to.String())
+			}
+			// A write that never happens: the method that was meant to record a field and did
+			// not, the cache entry never stored, the error assigned on one path and read on
+			// another. Everything around it compiles and runs, and only an assertion on the state
+			// the write was for notices.
+			//
+			// Only `=`, because dropping a `:=` takes the declaration with it. Not a write to the
+			// blank identifier, which exists to keep something used and only ever produces a
+			// mutant that does not compile. Not the assignment a select case receives with, which
+			// would leave `case :` behind.
+			if typed.Tok == token.ASSIGN && !allBlank(typed.Lhs) {
+				if clause, ok := parent.(*ast.CommClause); !ok || clause.Comm != ast.Stmt(typed) {
+					record(typed.Pos(), int(typed.End()-typed.Pos()), "assign-drop", "")
+				}
+			}
+
+		case *ast.CaseClause:
+			// The switch's guard-never: the arm is chosen and does nothing. A switch over the
+			// variants of a type is where one arm is easiest to get subtly wrong, and an arm no
+			// test notices doing nothing is one no test has checked the outcome of.
+			//
+			// Not an arm whose one statement is a call or a write: another operator already makes
+			// exactly this edit, or the call is a panic marking an arm that cannot happen, or a log
+			// line. See leftToOtherOperators.
+			if len(typed.Body) > 0 && !leftToOtherOperators(typed.Body) {
+				from, to := typed.Body[0].Pos(), typed.Body[len(typed.Body)-1].End()
+				record(from, int(to-from), "case-empty", "")
 			}
 
 		case *ast.IfStmt:
@@ -634,10 +791,22 @@ func mutateFile(fileSet *token.FileSet, file *ast.File, source []byte, packageDi
 			// "logged it and carried on". mutest parses without type information, so the name is
 			// the evidence — which is sound in Go, where an error value is called err by
 			// convention everywhere it is returned.
+			//
+			// An error made on the way out counts the same: `return fmt.Errorf("saving: %w", err)`
+			// is how idiomatic Go returns most of its failures, and the bare identifier alone left
+			// all of those untried.
 			for _, result := range typed.Results {
-				identifier, ok := result.(*ast.Ident)
-				if ok && looksLikeError(identifier.Name) {
-					record(identifier.NamePos, len(identifier.Name), "error-swallow", "nil")
+				switch value := result.(type) {
+				case *ast.Ident:
+					if looksLikeError(value.Name) {
+						record(value.NamePos, len(value.Name), "error-swallow", "nil")
+					}
+				case *ast.CallExpr:
+					if calls(value, fmtPackage, "Errorf") || calls(value, errorsPackage, "New", "Join") {
+						if _, length, spanned := span(value); spanned {
+							record(value.Pos(), length, "error-swallow", "nil")
+						}
+					}
 				}
 			}
 
@@ -656,6 +825,8 @@ func mutateFile(fileSet *token.FileSet, file *ast.File, source []byte, packageDi
 			swapArguments(typed)
 			detachContext(typed)
 			emptyAppend(typed)
+			callTwin(typed)
+			unwrapComparison(typed)
 			// An unbuffered channel is a rendezvous: the send does not complete until somebody is
 			// there to receive it, and that ordering is often the only synchronisation there is.
 			// Giving it room for one turns the send into a deposit, so the two sides stop meeting
@@ -727,9 +898,9 @@ func mutateFile(fileSet *token.FileSet, file *ast.File, source []byte, packageDi
 
 		case *ast.UnaryExpr:
 			// Dropping a `!` inverts a guard without changing anything else on the line, which
-			// is the shape of the mistake it stands for. Not where it is the whole guard: see
-			// isWholeGuard.
-			if typed.Op == token.NOT && !isWholeGuard(parent, typed) {
+			// is the shape of the mistake it stands for. Not where the forced guards already ask: see
+			// subsumedByForcedGuards.
+			if typed.Op == token.NOT && !subsumedByForcedGuards(ancestors, parent, typed) {
 				record(typed.OpPos, len(token.NOT.String()), "remove-negation", " ")
 			}
 			// The same edit on a number: a refund that debits, an offset that moves the wrong way.
@@ -749,6 +920,11 @@ func mutateFile(fileSet *token.FileSet, file *ast.File, source []byte, packageDi
 
 		case *ast.BasicLit:
 			if typed.Kind == token.STRING {
+				if call, ok := parent.(*ast.CallExpr); ok && len(call.Args) > 0 && call.Args[0] == ast.Expr(typed) &&
+					calls(call, fmtPackage, "Errorf") {
+					unwrapVerbs(typed)
+				}
+
 				// A struct tag is a string that changes what the storage layer writes rather than
 				// what the program says, so it is read for that first and never emptied.
 				if field, ok := parent.(*ast.Field); ok && field.Tag == typed {
@@ -814,6 +990,14 @@ func mutateFile(fileSet *token.FileSet, file *ast.File, source []byte, packageDi
 		}
 
 		return true
+	})
+
+	// The walk records a site when it reaches the node that owns it, which is not always in source
+	// order: an arm is emptied before its case expression is visited, and a compound assignment's
+	// operator before its target. Generate promises position order, so it is restored here, stably,
+	// so the mutants of one site keep the order their operators produced them in.
+	sort.SliceStable(mutants, func(left, right int) bool {
+		return mutants[left].Site.Offset < mutants[right].Site.Offset
 	})
 
 	return mutants
@@ -924,6 +1108,75 @@ var logLevels = map[string]bool{
 	"Error": true, "Fatal": true, "Panic": true, "Print": true, "Log": true,
 }
 
+// mirrored pairs a function with the one that does the same thing from the other side, in both
+// directions. Every pair shares a signature, which is what lets call-twin promise a mutant that
+// compiles.
+func mirrored(pairs ...[2]string) map[string]string {
+	twins := make(map[string]string, 2*len(pairs))
+	for _, pair := range pairs {
+		twins[pair[0]], twins[pair[1]] = pair[1], pair[0]
+	}
+
+	return twins
+}
+
+// textTwins are the strings and bytes functions that look at the other end, or the other case.
+var textTwins = mirrored(
+	[2]string{"HasPrefix", "HasSuffix"}, [2]string{"TrimPrefix", "TrimSuffix"},
+	[2]string{"CutPrefix", "CutSuffix"}, [2]string{"TrimLeft", "TrimRight"},
+	[2]string{"Index", "LastIndex"}, [2]string{"IndexByte", "LastIndexByte"},
+	[2]string{"IndexAny", "LastIndexAny"}, [2]string{"IndexFunc", "LastIndexFunc"},
+	[2]string{"ToLower", "ToUpper"},
+)
+
+// packageTwins are the mirrored functions call-twin swaps, by the import path that declares them.
+var packageTwins = map[string]map[string]string{
+	"strings": textTwins,
+	"bytes":   textTwins,
+	"math":    mirrored([2]string{"Floor", "Ceil"}, [2]string{"Min", "Max"}),
+	"slices":  mirrored([2]string{"Min", "Max"}, [2]string{"MinFunc", "MaxFunc"}),
+}
+
+// builtinTwins are the predeclared functions with a mirror.
+var builtinTwins = mirrored([2]string{"min", "max"})
+
+// methodTwins are the method names with a mirror on any receiver: time.Time's, and any of the
+// module's own types that answers the same question.
+var methodTwins = mirrored([2]string{"Before", "After"})
+
+// allBlank reports whether every target of an assignment is the blank identifier.
+func allBlank(targets []ast.Expr) bool {
+	for _, target := range targets {
+		if identifier, ok := target.(*ast.Ident); !ok || identifier.Name != "_" {
+			return false
+		}
+	}
+
+	return true
+}
+
+// leftToOtherOperators reports whether a clause body is one statement that emptying the arm would
+// only ask about again, or ask nothing:
+//   - a call: remove-statement already deletes it, byte for byte; a panic is how a switch marks an
+//     arm that cannot happen; and a log line is what nobody has an opinion about
+//   - a write: assign-drop already drops it, or it is to the blank and emptying it changes nothing
+func leftToOtherOperators(body []ast.Stmt) bool {
+	if len(body) != 1 {
+		return false
+	}
+
+	switch statement := body[0].(type) {
+	case *ast.ExprStmt:
+		_, ok := statement.X.(*ast.CallExpr)
+
+		return ok
+	case *ast.AssignStmt:
+		return statement.Tok == token.ASSIGN
+	}
+
+	return false
+}
+
 // isLogLevel reports whether a method name writes a message, allowing the f and ln spellings that
 // every logger in Go carries beside the plain one.
 func isLogLevel(name string) bool {
@@ -1024,20 +1277,24 @@ func isBooleanLiteral(expr ast.Expr) bool {
 	return ok && (identifier.Name == "true" || identifier.Name == "false")
 }
 
-// isWholeGuard reports whether expr is the entire condition of an if statement, where inverting it
-// asks nothing guard-never and guard-always do not already ask.
+// subsumedByForcedGuards reports whether inverting expr asks nothing guard-never and guard-always do
+// not already ask: it is the entire condition of an if that no loop evaluates more than once.
 //
 // On one evaluation an inverted condition behaves exactly like one of the two forced guards: like
 // guard-never where the condition was true and like guard-always where it was false. So a test that
 // notices the inversion almost always notices a forced guard, and a guard nobody decides is already
 // reported by the forced pair. Measured over 6,457 mutants from three modules, 388 inversions sat in
-// this position and 2 of them survived while both forced guards were killed — so dropping them
-// spends about one trial in seventeen less for two findings. Inside `a && b`, in a return or in an
-// assignment the inversion is not subsumed, and it is still tried there.
-func isWholeGuard(parent ast.Node, expr ast.Expr) bool {
+// this position and 2 of them survived while both forced guards were killed.
+//
+// A loop breaks the equivalence. A guard that reads what its own branch writes — a running maximum,
+// a first-seen set — evaluates differently every turn once inverted, and a test both forced guards
+// pass can still catch it: `if x > m { m = x }` from 3 over [1, 3] ends at 3 under either forced
+// guard and at 1 inverted. So inside a loop the inversion is still tried, as it is inside `a && b`, in
+// a return and in an assignment.
+func subsumedByForcedGuards(path []ast.Node, parent ast.Node, expr ast.Expr) bool {
 	statement, ok := parent.(*ast.IfStmt)
 
-	return ok && statement.Cond == expr
+	return ok && statement.Cond == expr && !withinLoop(path)
 }
 
 // withinConst reports whether the end of path sits in a const declaration. The nearest declaration

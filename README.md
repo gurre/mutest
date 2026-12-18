@@ -199,8 +199,9 @@ floor is what still stops them. Give a sweep its own `-cache` if you routinely r
   spelled out or left out, which no test has an opinion about. A module with no `dynamodbav` tags
   simply gets no mutants from this operator.
 - **negate-conditional** and **remove-negation** leave a comparison or `!` alone where it is the
-  whole condition of an `if`. Forcing that guard never and always asks the same question, and the
-  answers differed for 2 of 388 such sites measured.
+  whole condition of an `if` outside a loop. Forcing that guard never and always asks the same
+  question, and the answers differed for 2 of 388 such sites measured. In a loop, a guard that reads
+  what its branch writes can tell an inversion from both forced guards, so it is still inverted there.
 - **integer-literal** leaves the value a `const` is declared as alone. A test that names the constant
   adapts to the change, so only a test that repeats the number could notice.
 - **remove-defer** never runs a deferred `Unlock` early: only a race shows that, and trials do not

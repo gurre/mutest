@@ -77,8 +77,9 @@ func statements(t *rapid.T, depth int, inLoop bool, label string) string {
 	count := rapid.IntRange(0, 3).Draw(t, label+"-count")
 	for n := range count {
 		l := fmt.Sprintf("%s-%d", label, n)
-		kind := rapid.IntRange(0, 5).Draw(t, l+"-kind")
-		if depth <= 0 && kind >= 2 {
+		kind := rapid.IntRange(0, 8).Draw(t, l+"-kind")
+		// At the bottom only the kinds that hold no statements of their own.
+		if depth <= 0 && kind != 1 && kind != 6 && kind != 8 {
 			kind = 0
 		}
 		switch kind {
@@ -101,12 +102,32 @@ func statements(t *rapid.T, depth int, inLoop bool, label string) string {
 			out.WriteString("if " + boolExpr(t, 1, l+"-brk") + " {\nbreak\n}\n")
 			out.WriteString("if " + boolExpr(t, 1, l+"-cnt") + " {\ncontinue\n}\n")
 			out.WriteString("a += i\n}\n")
-		default:
+		case 5:
 			if inLoop {
 				out.WriteString("if " + boolExpr(t, 1, l+"-early") + " {\nbreak\n}\n")
 			} else {
 				out.WriteString("if " + boolExpr(t, 1, l+"-early") + " {\nreturn " + intExpr(t, 2, l+"-ret") + "\n}\n")
 			}
+		case 6:
+			// A write to a field, a map entry or the blank identifier: assign-drop's sites, and the
+			// one of them it must leave alone.
+			target := rapid.SampledFrom([]string{"st.n", "m[s]", "a", "_"}).Draw(t, l+"-wtgt")
+			out.WriteString(target + " = " + intExpr(t, 1, l+"-wval") + "\n")
+		case 7:
+			// A switch with arms that do something, one that is empty and one that only panics:
+			// case-empty's sites and both of its exclusions.
+			out.WriteString("switch " + intExpr(t, 1, l+"-tag") + " {\ncase 1:\n" + statements(t, depth-1, inLoop, l+"-arm") +
+				"case 2:\n")
+			if rapid.Bool().Draw(t, l+"-panics") {
+				out.WriteString("default:\npanic(\"unreachable\")\n")
+			} else {
+				out.WriteString("default:\n" + statements(t, depth-1, inLoop, l+"-dflt"))
+			}
+			out.WriteString("}\n")
+		default:
+			// A mirrored call in a guard, on an imported package and on a builtin.
+			call := rapid.SampledFrom([]string{`strings.HasPrefix(s, "k")`, `strings.Index(s, "k") > 0`, "min(a, b) < max(a, b)"}).Draw(t, l+"-twin")
+			out.WriteString("if " + call + " {\na = len(strings.ToLower(s))\n}\n")
 		}
 	}
 	return out.String()
@@ -115,14 +136,25 @@ func statements(t *rapid.T, depth int, inLoop bool, label string) string {
 // goFile draws a small valid Go file of one to three functions over the typed parameters.
 var goFile = rapid.Custom(func(t *rapid.T) string {
 	var out strings.Builder
-	out.WriteString("package p\n\n")
+	out.WriteString("package p\n\nimport (\n\"errors\"\n\"fmt\"\n\"strings\"\n\"sync\"\n)\n\n")
+	// A const block, whose values integer-literal leaves alone, and the sentinel the error functions
+	// compare against.
+	fmt.Fprintf(&out, "const (\nlimit = %d\nsecond\n)\n\nvar errGone = errors.New(\"gone\")\n\n", rapid.IntRange(0, 999).Draw(t, "limit"))
 	functions := rapid.IntRange(1, 3).Draw(t, "functions")
 	for n := range functions {
 		label := fmt.Sprintf("fn%d", n)
 		fmt.Fprintf(&out, "func f%d(a, b int, x, y bool, s string, f float64) int {\n", n)
-		out.WriteString("_, _, _, _ = x, y, s, f\n")
+		out.WriteString("_, _, _, _ = x, y, s, f\nm := map[string]int{}\nvar st struct{ n int }\n_, _ = m, st\n")
 		out.WriteString(statements(t, 2, false, label))
 		out.WriteString("return " + intExpr(t, 3, label+"-result") + "\n}\n\n")
+
+		// The error-handling operators: a deferred unlock, a comparison through wrapping, and errors
+		// made on the way out with formats that do and do not wrap.
+		format := rapid.SampledFrom([]string{"%w", "g: %w", "100%%w", "%%%w", "%d %w"}).Draw(t, label+"-format")
+		fmt.Fprintf(&out, "func g%d(mu *sync.Mutex, err error, ch chan error) error {\nmu.Lock()\ndefer mu.Unlock()\n", n)
+		// A receive assigned in a select case, which assign-drop must leave alone or `case :` remains.
+		out.WriteString("select {\ncase err = <-ch:\nreturn err\ndefault:\n}\n")
+		fmt.Fprintf(&out, "if errors.Is(err, errGone) {\nreturn fmt.Errorf(%q, limit, err)\n}\n\nreturn errors.Join(err, errors.New(\"x\"))\n}\n\n", format)
 	}
 	return out.String()
 })

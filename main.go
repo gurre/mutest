@@ -314,18 +314,21 @@ compiled cannot move either number.
 Operators, one per mistake somebody actually makes:
 
   conditional-boundary   <  <=  >  >=             moves a boundary: the off-by-one
-  negate-conditional     <  <=  >  >=  ==  !=     inverts a check that is not a whole guard
+  negate-conditional     <  <=  >  >=  ==  !=     inverts a check, other than a guard outside a loop
   logical-connector      &&  ||                   swaps a connector
   arithmetic             +  -  *  /  %  -x  +=    swaps an operation, assigned or not, or drops a negation
   bitwise                &  |  ^  &^  &=          widens or narrows a mask, assigned or not
   shift                  <<  >>  <<=  >>=         shifts the other way, assigned or not
   increment              ++  --                   counts the other way
-  remove-negation        !                        drops a negation that is not a whole guard
+  remove-negation        !                        drops a negation, other than a guard outside a loop
   loop-control           break  continue          stops early, or fails to
   guard-never            if c -> if false && (c)  the branch never fires
   guard-always           if c -> if true || (c)   the branch always fires
-  error-swallow          return err -> nil        loses a failure on the way out
+  case-empty             case x: f() -> case x:   the arm is chosen and does nothing
+  error-swallow          return err -> nil        loses a failure on the way out, wrapped or not
+  error-chain            Errorf wrap, errors.Is   breaks the chain a caller finds the cause through
   remove-statement       f()                      never makes a call nothing reads
+  assign-drop            x.f = v                  never makes a write
   remove-defer           defer f() -> f()         runs a cleanup early, other than an unlock
   struct-tag             dynamodbav omitempty     stores the empty value instead of no attribute
   boolean-literal        true  false              says the opposite
@@ -333,6 +336,7 @@ Operators, one per mistake somebody actually makes:
   integer-literal        n becomes n+1, and 1 becomes 0, outside a const declaration
   float-literal          n.m becomes n+1 . m
   argument-swap          f(a, b) -> f(b, a)       transposes two arguments of one shape
+  call-twin              HasPrefix -> HasSuffix   calls the mirror: other end, other way, other extreme
   context-detach         f(ctx) -> f(ctx.Background())  drops the deadline and the cancellation
   append-nothing         append(xs, x) -> xs      never adds what was being collected
   field-omit             T{A: x, B: y} -> T{B: y} leaves a field at its zero value
@@ -494,15 +498,26 @@ those is a suite that would not notice the ordering going wrong.
 
 Some sites are left out because another operator already asks their question, or because no
 ordinary test could answer it. Measured over 6,457 defects from three modules:
-- Inverting a whole if condition is left to the forced guards. On a single evaluation an inverted
-  guard behaves like one of them, and of 388 inversions only 2 survived while both forced guards
-  were killed.
+- Inverting a whole if condition outside a loop is left to the forced guards. On a single evaluation an
+  inverted guard behaves like one of them, and of 388 inversions only 2 survived while both forced
+  guards were killed. In a loop a guard reading what its branch writes breaks that, so it stays.
 - The value of a const is not moved. A test that names the constant reads the moved value too, so
   only one that repeats the number could notice; these survived at twice the rate of other integers,
   and they were timeouts and limits.
 - A deferred unlock is not run early. Only a second goroutine arriving at the wrong moment shows
   it, trials do not run under -race, and 16 of 19 early cleanups survived, nearly all of them
   unlocks.
+
+Four operators cover the shapes idiomatic Go is mostly written in, which used to produce no defect
+at all. assign-drop drops a write — a field, a map entry, a reassignment — but never a :=, a write
+to _ or a select's receive, each of which would only fail to compile or parse. case-empty is the
+switch's guard-never; an arm of one call or one write is left to remove-statement and assign-drop,
+which already make that edit, and an arm that only panics marks a case that cannot happen.
+error-chain unwraps an Errorf and turns errors.Is into ==, which only a test handing over a wrapped
+error notices, except on a context's Err, which is never wrapped. error-swallow now also returns nil
+in place of an error made on the way out. call-twin swaps a call for its mirror with the same
+signature, so the defect compiles and reads correctly in review; time.After is a package function,
+not the method, and is left alone.
 
 A sweep picks up where the last one stopped. Every verdict is kept as it lands, under a
 fingerprint of everything that decided it: this mutest build, the go command and its settings,

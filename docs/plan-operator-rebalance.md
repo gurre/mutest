@@ -137,3 +137,22 @@ were previously unmeasured.
    `internal/mutation` and confirm every new closure's sites are killed.
 5. Review by an expert board (Sonnet subagents), with a second round on the combined findings. Commit
    with this plan in two changelog-style commits, prune first, then add, so each can be reverted alone.
+
+## Outcome (after two review rounds)
+
+Measured on this module with `go run . -list`: pruning took 5,043 defects to 4,545; the new operators
+add about 700 sites (assign-drop ~440, case-empty ~130, error-swallow +~80, call-twin ~70, error-chain ~70).
+
+Changed from the plan after review:
+- The whole-guard inversion skip applies only outside a loop. A loop guard that reads what its branch
+  writes (a running maximum) tells an inversion from both forced guards.
+- case-empty leaves an arm of one call or one `=` write to remove-statement and assign-drop, which made
+  byte-identical mutants; this also covers panic-only, log-only and `_ = x` arms.
+- call-twin does not mirror Before/After on an imported package (`time.After` has no `time.Before`).
+- error-chain skips `errors.Is(x.Err(), …)`: an Err accessor hands back an unwrapped error.
+- Mutants are sorted by offset, so Generate's documented position order holds.
+
+Declined, with the reason recorded beside the code or in `-why`: narrowing error-swallow inside
+`if err != nil` (same overlap as bare `return err`), Index/ToLower narrowing (survivors are real input
+gaps), a const name filter (a guess), zero-value dataflow for assign-drop (estimated 20–30% equivalent
+there; needs flow analysis), and `%[1]w` (rare, a conservative miss).

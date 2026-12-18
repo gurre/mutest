@@ -5,6 +5,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1489,5 +1490,371 @@ func TestADeferredUnlockIsNotRunEarly(t *testing.T) {
 	}
 	if !strings.Contains(early[0].Line, "done()") {
 		t.Errorf("the deferred call run early must be done(), got %s", early[0])
+	}
+}
+
+// TestAWriteIsTriedAsNeverHappening covers assign-drop: a field write, a map write and a plain
+// reassignment are each dropped whole. It exists because a method that forgets to record a value is
+// one of the defects shipped most often, and nothing else mutates a write whose value is a bare name.
+func TestAWriteIsTriedAsNeverHappening(t *testing.T) {
+	mutants := generate(t, "package subject\n\ntype s struct{ n int }\n\nfunc (v *s) f(m map[string]int, k string, n int) int {\n\tv.n = n\n\tm[k] = n\n\tn = 0\n\n\treturn n\n}\n")
+
+	dropped := map[string]bool{}
+	for _, candidate := range operated(mutants, "assign-drop") {
+		if candidate.Replacement != "" {
+			t.Errorf("a dropped write must be replaced by nothing, got %s", candidate)
+		}
+		dropped[candidate.Original] = true
+	}
+	for _, write := range []string{"v.n = n", "m[k] = n", "n = 0"} {
+		if !dropped[write] {
+			t.Errorf("the write %q must be tried as never happening, got %v", write, dropped)
+		}
+	}
+}
+
+// TestADeclarationABlankWriteAndASelectReceiveAreNotDropped covers assign-drop's exclusions. Dropping
+// a := takes the declaration with it, dropping a write to _ orphans what it kept used, and dropping a
+// select's receive leaves `case :` — each a mutant that cannot compile or parse, and a trial wasted.
+func TestADeclarationABlankWriteAndASelectReceiveAreNotDropped(t *testing.T) {
+	mutants := generate(t, "package subject\n\nfunc f(ch chan int) int {\n\tv := 1\n\t_ = v\n\tselect {\n\tcase v = <-ch:\n\t\treturn v\n\t}\n}\n")
+
+	if found := operated(mutants, "assign-drop"); len(found) != 0 {
+		t.Errorf("a declaration, a blank write and a select receive must not be dropped, got %s", found[0])
+	}
+}
+
+// TestASwitchArmIsTriedDoingNothing covers case-empty: each arm with a body is emptied, in an
+// expression switch and in a type switch alike. It exists because a switch had no counterpart to
+// guard-never, so an arm no test checks the outcome of was reported as covered.
+func TestASwitchArmIsTriedDoingNothing(t *testing.T) {
+	mutants := generate(t, "package subject\n\nfunc f(n int, v any) int {\n\tswitch n {\n\tcase 1:\n\t\tn += 2\n\t\tn *= 3\n\tcase 2:\n\tdefault:\n\t\tn = 0\n\t}\n\tswitch v.(type) {\n\tcase string:\n\t\tn++\n\t}\n\n\treturn n\n}\n")
+
+	emptied := map[string]bool{}
+	for _, candidate := range operated(mutants, "case-empty") {
+		emptied[candidate.Original] = true
+	}
+	// The whole body goes as one mutant, and an arm already empty has nothing to take away.
+	want := []string{"n += 2\n\t\tn *= 3", "n++"}
+	if len(emptied) != len(want) {
+		t.Errorf("each arm with a body must be emptied exactly once, got %v", emptied)
+	}
+	for _, body := range want {
+		if !emptied[body] {
+			t.Errorf("the arm %q must be tried doing nothing, got %v", body, emptied)
+		}
+	}
+}
+
+// TestAnArmThatIsOneWriteOrCallIsEmptiedOnlyOnce covers case-empty's deduplication: an arm whose
+// only statement is a write or a call is already emptied byte for byte by assign-drop or
+// remove-statement, and trying the same edit under two names spends two trials on one question.
+func TestAnArmThatIsOneWriteOrCallIsEmptiedOnlyOnce(t *testing.T) {
+	mutants := generate(t, "package subject\n\nfunc f(n int, g func()) int {\n\tswitch n {\n\tcase 1:\n\t\tn = 2\n\tcase 2:\n\t\tg()\n\t}\n\n\treturn n\n}\n")
+
+	edits := map[string][]string{}
+	for _, candidate := range mutants {
+		if candidate.Replacement == "" {
+			key := strconv.Itoa(candidate.Site.Offset) + ":" + candidate.Original
+			edits[key] = append(edits[key], candidate.Operator)
+		}
+	}
+	for edit, operators := range edits {
+		if len(operators) != 1 {
+			t.Errorf("the edit %s must be tried once, got it under %v", edit, operators)
+		}
+	}
+	if len(operated(mutants, "assign-drop")) != 1 || len(operated(mutants, "remove-statement")) != 1 {
+		t.Errorf("the write and the call must each still be dropped by their own operator")
+	}
+}
+
+// TestAGuardInALoopIsStillInverted covers the loop exception to the forced-guard narrowing. A guard
+// that reads what its branch writes evaluates differently on every turn once inverted: from 3 over
+// [1, 3], `if x > m { m = x }` ends at 3 under either forced guard and at 1 inverted, so only the
+// inversion can catch a test that never moves the maximum.
+func TestAGuardInALoopIsStillInverted(t *testing.T) {
+	mutants := generate(t, "package subject\n\nfunc f(xs []int, seen map[int]bool) int {\n\tm := 3\n\tfor _, x := range xs {\n\t\tif x > m {\n\t\t\tm = x\n\t\t}\n\t\tif !seen[x] {\n\t\t\tseen[x] = true\n\t\t}\n\t}\n\n\treturn m\n}\n")
+
+	if found := operated(mutants, "negate-conditional"); len(found) != 1 {
+		t.Errorf("a guard inside a loop must still be inverted, got %d", len(found))
+	}
+	if found := operated(mutants, "remove-negation"); len(found) != 1 {
+		t.Errorf("a negated guard inside a loop must still lose its negation, got %d", len(found))
+	}
+}
+
+// TestAPackageFunctionNamedLikeAMirroredMethodIsLeftAlone covers call-twin's method rule. The rule
+// swaps Before and After on any value, but time.After is a package function and time has no Before,
+// so swapping it would only ever fail to compile — on the line every Go timeout is written on.
+func TestAPackageFunctionNamedLikeAMirroredMethodIsLeftAlone(t *testing.T) {
+	mutants := generate(t, "package subject\n\nimport \"time\"\n\nfunc f(ch chan int, deadline time.Time) bool {\n\tselect {\n\tcase <-ch:\n\tcase <-time.After(time.Second):\n\t}\n\n\treturn deadline.After(deadline)\n}\n")
+
+	twins := operated(mutants, "call-twin")
+	if len(twins) != 1 || !strings.Contains(twins[0].Line, "deadline.After") {
+		t.Errorf("only the method on a value may be mirrored, got %v", twins)
+	}
+}
+
+// TestAContextsErrIsNotComparedUnwrapped covers error-chain's one exclusion: a context's Err
+// returns its sentinel unwrapped, always, so turning errors.Is into == there answers the same and
+// can only produce a survivor nobody could kill.
+func TestAContextsErrIsNotComparedUnwrapped(t *testing.T) {
+	mutants := generate(t, "package subject\n\nimport (\n\t\"context\"\n\t\"errors\"\n)\n\nfunc f(ctx context.Context, err error) bool {\n\treturn errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.Canceled)\n}\n")
+
+	chained := operated(mutants, "error-chain")
+	if len(chained) != 1 || !strings.HasPrefix(chained[0].Original, "errors.Is(err,") {
+		t.Errorf("only the error that could have been wrapped may be compared unwrapped, got %v", chained)
+	}
+}
+
+// TestAnArmThatOnlyPanicsIsNotEmptied covers case-empty's exclusion: a lone panic is how a switch
+// marks an arm that cannot happen, and emptying it only produces a survivor nobody should test.
+func TestAnArmThatOnlyPanicsIsNotEmptied(t *testing.T) {
+	mutants := generate(t, "package subject\n\nfunc f(n int) int {\n\tswitch n {\n\tcase 1:\n\t\treturn 1\n\tdefault:\n\t\tpanic(\"unreachable\")\n\t}\n}\n")
+
+	emptied := operated(mutants, "case-empty")
+	if len(emptied) != 1 || emptied[0].Original != "return 1" {
+		t.Errorf("only the arm that does something may be emptied, got %v", emptied)
+	}
+}
+
+// TestAnErrorMadeOnTheWayOutIsSwallowed covers the widening of error-swallow to a wrapped or new
+// error, under whatever name the file imported fmt and errors as. Before it, the most common way Go
+// returns a failure produced no mutant at all.
+func TestAnErrorMadeOnTheWayOutIsSwallowed(t *testing.T) {
+	mutants := generate(t, "package subject\n\nimport (\n\tstderrors \"errors\"\n\t\"fmt\"\n)\n\nfunc f(n int, err error) error {\n\tswitch n {\n\tcase 1:\n\t\treturn fmt.Errorf(\"one: %w\", err)\n\tcase 2:\n\t\treturn stderrors.New(\"two\")\n\tcase 3:\n\t\treturn stderrors.Join(err, err)\n\t}\n\n\treturn nil\n}\n")
+
+	swallowed := map[string]bool{}
+	for _, candidate := range operated(mutants, "error-swallow") {
+		if candidate.Replacement != "nil" {
+			t.Errorf("a made error must be swallowed as nil, got %s", candidate)
+		}
+		swallowed[candidate.Original] = true
+	}
+	for _, made := range []string{`fmt.Errorf("one: %w", err)`, `stderrors.New("two")`, "stderrors.Join(err, err)"} {
+		if !swallowed[made] {
+			t.Errorf("%s must be tried as nil, got %v", made, swallowed)
+		}
+	}
+}
+
+// TestACallThatOnlyLooksLikeErrorsIsNotSwallowed covers the import check behind the widening: a
+// local value called errors, or a file that never imported fmt, is not the package, and swallowing
+// its result as nil would be a mutant that may not compile and asks nothing.
+func TestACallThatOnlyLooksLikeErrorsIsNotSwallowed(t *testing.T) {
+	mutants := generate(t, "package subject\n\ntype maker struct{}\n\nfunc (maker) New(string) error { return nil }\n\nfunc f() error {\n\terrors := maker{}\n\n\treturn errors.New(\"x\")\n}\n")
+
+	if found := operated(mutants, "error-swallow"); len(found) != 0 {
+		t.Errorf("a call on a local that is not the errors package must not be swallowed, got %s", found[0])
+	}
+}
+
+// TestAWrappedErrorIsTriedUnwrapped covers error-chain: %w becomes %v, an escaped %%w is left
+// alone, and errors.Is becomes a plain comparison. It exists because a suite that only ever passes the
+// sentinel unwrapped cannot tell the two apart, and every caller relying on the wrapping breaks.
+func TestAWrappedErrorIsTriedUnwrapped(t *testing.T) {
+	source := "package subject\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n)\n\nvar errGone = errors.New(\"gone\")\n\nfunc f(err error) error {\n\tif errors.Is(err, errGone) {\n\t\treturn fmt.Errorf(\"100%%w %s: %w\", \"x\", err)\n\t}\n\n\treturn nil\n}\n"
+	mutants := generate(t, source)
+
+	chained := operated(mutants, "error-chain")
+	if len(chained) != 2 {
+		t.Fatalf("one %%w and one errors.Is must each produce one mutant, got %v", chained)
+	}
+	if chained[0].Original != "errors.Is(err, errGone)" || chained[0].Replacement != "(err == errGone)" {
+		t.Errorf("errors.Is must be tried as a plain comparison, got %s", chained[0])
+	}
+	if chained[1].Original != "%w" || chained[1].Replacement != "%v" {
+		t.Errorf("the wrapping verb must be tried as %%v, got %s", chained[1])
+	}
+	// The %%w is a literal percent followed by w, so the verb changed must be the one after it.
+	mutated, err := chained[1].Apply([]byte(source))
+	if err != nil {
+		t.Fatalf("applying the unwrapping must succeed, got error: %v", err)
+	}
+	if !strings.Contains(string(mutated), `"100%%w %s: %v"`) {
+		t.Errorf("only the real verb may be unwrapped, got:\n%s", mutated)
+	}
+	for _, candidate := range operated(mutants, "argument-swap") {
+		if strings.Contains(candidate.Original, "errGone") {
+			t.Errorf("the arguments of errors.Is must be left to error-chain, got %s", candidate)
+		}
+	}
+}
+
+// TestAMirroredCallIsTriedTheOtherWayRound covers call-twin across a package function, an imported
+// package under another name, a builtin and a method. It exists because HasSuffix where HasPrefix was
+// meant reads correctly in review, and a test whose input matches at both ends cannot tell them apart.
+func TestAMirroredCallIsTriedTheOtherWayRound(t *testing.T) {
+	mutants := generate(t, "package subject\n\nimport (\n\tstr \"strings\"\n\t\"math\"\n\t\"time\"\n)\n\nfunc f(s string, x float64, a, b int, t time.Time) bool {\n\t_ = math.Floor(x) + float64(min(a, b))\n\n\treturn str.HasPrefix(s, \"k\") && t.Before(t)\n}\n")
+
+	twins := map[string]string{}
+	for _, candidate := range operated(mutants, "call-twin") {
+		twins[candidate.Original] = candidate.Replacement
+	}
+	want := map[string]string{"Floor": "Ceil", "min": "max", "HasPrefix": "HasSuffix", "Before": "After"}
+	for original, replacement := range want {
+		if twins[original] != replacement {
+			t.Errorf("%s must be tried as %s, got %q", original, replacement, twins[original])
+		}
+	}
+	if len(twins) != len(want) {
+		t.Errorf("only mirrored calls may be swapped, got %v", twins)
+	}
+}
+
+// TestACallOnAPackageWithoutAMirrorIsLeftAlone covers call-twin's table lookup: a strings function
+// with no mirror produces nothing. It also pins the accepted cost of matching by name without type
+// information — a local that shadows strings is taken for the package — so a change to that is a
+// decision somebody makes on purpose rather than one that slips in.
+func TestACallOnAPackageWithoutAMirrorIsLeftAlone(t *testing.T) {
+	mutants := generate(t, "package subject\n\nimport \"strings\"\n\ntype text struct{}\n\nfunc (text) HasPrefix(string, string) bool { return true }\n\nfunc f(s string) bool {\n\t_ = strings.Contains(s, \"x\")\n\t{\n\t\tstrings := text{}\n\n\t\treturn strings.HasPrefix(s, \"k\")\n\t}\n}\n")
+
+	twins := operated(mutants, "call-twin")
+	for _, candidate := range twins {
+		if candidate.Original == "Contains" {
+			t.Errorf("a function with no mirror must not be swapped, got %s", candidate)
+		}
+	}
+	// The shadow is swapped as if it were the package. Here text has no HasSuffix, so the type check
+	// settles the mutant as invalid before any trial runs.
+	if len(twins) != 1 || twins[0].Original != "HasPrefix" {
+		t.Errorf("the shadowing local's HasPrefix is expected to be mirrored as the package's, got %v", twins)
+	}
+}
+
+// TestMutantsComeInPositionOrder covers the order Generate promises. A switch arm is recorded when
+// its clause is reached, before the case expression above it, so without the final sort the order
+// would follow the walk rather than the file — and a report or a result file would jump backwards.
+func TestMutantsComeInPositionOrder(t *testing.T) {
+	mutants := generate(t, "package subject\n\nimport \"strings\"\n\nfunc f(s string, a []int, i int) int {\n\ta[i+1] += 2\n\tswitch {\n\tcase strings.HasPrefix(s, \"k\"):\n\t\treturn 1\n\t}\n\n\treturn 0\n}\n")
+
+	for index := 1; index < len(mutants); index++ {
+		if mutants[index].Site.Offset < mutants[index-1].Site.Offset {
+			t.Fatalf("mutants must come in position order, got %s before %s", mutants[index-1], mutants[index])
+		}
+	}
+}
+
+// TestUnwrappingLandsOnTheVerbItself covers where error-chain writes inside a format: after an odd
+// run of percent signs the verb is the last of them, and a position one off would rewrite a literal
+// percent and leave the wrapping in place — a mutant that still parses, so nothing else would notice.
+func TestUnwrappingLandsOnTheVerbItself(t *testing.T) {
+	source := "package subject\n\nimport \"fmt\"\n\nfunc f(err error) error {\n\treturn fmt.Errorf(\"at 100%%%w\", err)\n}\n"
+	chained := operated(generate(t, source), "error-chain")
+	if len(chained) != 1 {
+		t.Fatalf("one wrapping verb must produce one mutant, got %v", chained)
+	}
+
+	mutated, err := chained[0].Apply([]byte(source))
+	if err != nil {
+		t.Fatalf("applying the unwrapping must succeed, got error: %v", err)
+	}
+	if !strings.Contains(string(mutated), `"at 100%%%v"`) {
+		t.Errorf("the verb after the literal percent must be the one unwrapped, got:\n%s", mutated)
+	}
+}
+
+// TestOnlyTheFormatOfErrorfIsUnwrapped covers the position check: a %w passed as an argument is a
+// value printed by the format, not a verb of it, and changing it changes no chain.
+func TestOnlyTheFormatOfErrorfIsUnwrapped(t *testing.T) {
+	mutants := generate(t, "package subject\n\nimport \"fmt\"\n\nfunc f() error {\n\treturn fmt.Errorf(\"%s\", \"%w\")\n}\n")
+
+	if found := operated(mutants, "error-chain"); len(found) != 0 {
+		t.Errorf("a %%w outside the format must be left alone, got %s", found[0])
+	}
+}
+
+// TestAMirroredMethodNameWithTheWrongArityIsLeftAlone covers the arity check of the method rule.
+// Before and After compare one value with one other; a method of that name taking none or two is a
+// different method, and its mirror would not compile.
+func TestAMirroredMethodNameWithTheWrongArityIsLeftAlone(t *testing.T) {
+	mutants := generate(t, "package subject\n\ntype span struct{}\n\nfunc (span) Before(...int) bool { return true }\n\nfunc f(s span) bool {\n\treturn s.Before() && s.Before(1, 2)\n}\n")
+
+	if found := operated(mutants, "call-twin"); len(found) != 0 {
+		t.Errorf("a Before taking other than one argument must not be mirrored, got %s", found[0])
+	}
+}
+
+// TestAWriteToSeveralBlanksIsNotDropped covers allBlank on more than one target: `_, _ = a, b` keeps
+// two values used, and dropping it leaves both unused, which does not compile. A write with one real
+// target among blanks is a write, and is still dropped.
+func TestAWriteToSeveralBlanksIsNotDropped(t *testing.T) {
+	mutants := generate(t, "package subject\n\nfunc f(a, b int) int {\n\t_, _ = a, b\n\t_, a = b, b\n\n\treturn a\n}\n")
+
+	dropped := operated(mutants, "assign-drop")
+	if len(dropped) != 1 || dropped[0].Original != "_, a = b, b" {
+		t.Errorf("only the write with a real target may be dropped, got %v", dropped)
+	}
+}
+
+// TestAnArmOfOneCallIsLeftToOtherOperators covers which arms case-empty leaves alone and which it
+// does not. One call is already deleted by remove-statement, marks an unreachable arm when it is a
+// panic, or is a log line nobody has an opinion about; an arm of two statements is work somebody
+// could test, whatever its first statement is, and is emptied like any other.
+func TestAnArmOfOneCallIsLeftToOtherOperators(t *testing.T) {
+	mutants := generate(t, "package subject\n\nimport \"log\"\n\nfunc f(n int, done func()) int {\n\tswitch n {\n\tcase 1:\n\t\tpanic(\"x\")\n\tcase 2:\n\t\tlog.Println(\"two\")\n\tcase 3:\n\t\tpanic(\"x\")\n\t\tn = 1\n\tcase 4:\n\t\tdone()\n\t\tn = 2\n\t}\n\n\treturn n\n}\n")
+
+	emptied := map[string]bool{}
+	for _, candidate := range operated(mutants, "case-empty") {
+		emptied[candidate.Original] = true
+	}
+	want := []string{"panic(\"x\")\n\t\tn = 1", "done()\n\t\tn = 2"}
+	if len(emptied) != len(want) {
+		t.Errorf("only the arms of more than one call may be emptied, got %v", emptied)
+	}
+	for _, body := range want {
+		if !emptied[body] {
+			t.Errorf("the arm %q must be emptied, got %v", body, emptied)
+		}
+	}
+}
+
+// TestOnlyTheErrorsAndFmtPackagesMakeErrors covers the receiver, name and import checks behind the
+// widened error-swallow. Unwrap and Sprint are not constructors, a third package's New is not the
+// errors package's, and a local called errors in a file that imports errors is not the package
+// where it shadows it — though without type information only the first two can be told apart, which
+// the last assertion records rather than hides.
+func TestOnlyTheErrorsAndFmtPackagesMakeErrors(t *testing.T) {
+	mutants := generate(t, "package subject\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n\n\txerrors \"golang.org/x/xerrors\"\n)\n\nfunc f(n int, err error) (error, string) {\n\tswitch n {\n\tcase 1:\n\t\treturn errors.Unwrap(err), fmt.Sprint(n)\n\tcase 2:\n\t\treturn xerrors.New(\"x\"), \"\"\n\t}\n\n\treturn errors.New(\"made\"), \"\"\n}\n")
+
+	swallowed := operated(mutants, "error-swallow")
+	if len(swallowed) != 1 || swallowed[0].Original != `errors.New("made")` {
+		t.Errorf("only errors.New may be swallowed here, got %v", swallowed)
+	}
+}
+
+// TestTheArgumentsOfErrorsAsAreNotSwapped covers the As half of the argument-swap exclusion: the
+// target is a pointer, so the swap never compiles, and error-chain already asks about the wrapping.
+func TestTheArgumentsOfErrorsAsAreNotSwapped(t *testing.T) {
+	mutants := generate(t, "package subject\n\nimport \"errors\"\n\nfunc f(err, target error) bool {\n\treturn errors.As(err, target)\n}\n")
+
+	if found := operated(mutants, "argument-swap"); len(found) != 0 {
+		t.Errorf("the arguments of errors.As must not be swapped, got %s", found[0])
+	}
+}
+
+// TestTheMutantsOfOneSiteKeepTheirOrder covers the stability of the final sort. A comparison yields
+// its boundary and its inversion at the same offset, in that order, and a result file compared with
+// the last one must list them the same way every time — which a sort that is not stable, or that
+// treats equal offsets as out of order, breaks once there are more sites than an insertion sort
+// handles.
+func TestTheMutantsOfOneSiteKeepTheirOrder(t *testing.T) {
+	var source strings.Builder
+	source.WriteString("package subject\n\nfunc f(a, b int) []bool {\n\treturn []bool{\n")
+	for range 20 {
+		source.WriteString("\t\ta < b,\n")
+	}
+	source.WriteString("\t}\n}\n")
+
+	mutants := generate(t, source.String())
+	if len(mutants) < 40 {
+		t.Fatalf("the source must yield two mutants per comparison, got %d", len(mutants))
+	}
+	for index := 1; index < len(mutants); index++ {
+		previous, current := mutants[index-1], mutants[index]
+		if previous.Site.Offset == current.Site.Offset && previous.Operator != "conditional-boundary" {
+			t.Fatalf("the mutants of one site must keep the order their operators produced them in, got %s before %s", previous, current)
+		}
 	}
 }
