@@ -286,6 +286,24 @@ func (c *Cache) Retain() {
 			kept += found.size
 		}
 	}
+	// An action record the sweep read keeps the output it names. The go command marks an output used
+	// only when it opens it, and a probe whose test binary was already cached reads the records of
+	// every dependency without opening their archives. Evicting those would leave the records pointing
+	// at nothing, and the first trial would recompile the whole graph.
+	sizes := make(map[string]int64, len(entries))
+	for _, found := range entries {
+		sizes[found.name] = found.size
+	}
+	for _, found := range entries {
+		if !c.keep[found.name] || !strings.HasSuffix(found.name, "-a") {
+			continue
+		}
+		output := outputNamedBy(found.path)
+		if size, present := sizes[output]; present && !c.keep[output] {
+			c.keep[output] = true
+			kept += size
+		}
+	}
 	c.retained = true
 	c.evicted = map[string]bool{}
 
@@ -640,4 +658,21 @@ func scan(directory string) ([]entry, int64, error) {
 // same rule the go command's own trimming uses.
 func isEntry(name string) bool {
 	return strings.HasSuffix(name, "-a") || strings.HasSuffix(name, "-d")
+}
+
+// outputNamedBy reads an action record and names the output entry it points to, or "" when the
+// record does not read. A record is one line, "v1 <action> <output> <size> <time>", in every
+// version of the go command that has had a build cache.
+func outputNamedBy(record string) string {
+	// A file this process found in the cache directory it owns.
+	content, err := os.ReadFile(record) //nolint:gosec
+	if err != nil {
+		return ""
+	}
+	fields := strings.Fields(string(content))
+	if len(fields) < 3 || fields[0] != "v1" {
+		return ""
+	}
+
+	return fields[2] + "-d"
 }

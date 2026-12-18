@@ -5,7 +5,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -374,8 +373,8 @@ func TestATestBinaryIsNamedAsTheGoCommandNamesIt(t *testing.T) {
 // probe and the standalone trials. go test forwards these from GOFLAGS to the test binary; a chunk
 // that did not would run every test where the others ran under -short, and read a different suite.
 func TestTheTestFlagsInGOFLAGSReachAChunksRun(t *testing.T) {
-	got := testFlagsFromGOFLAGS("-trimpath -short -tags=integration -run=^TestFast -count=1 --parallel=2")
-	want := []string{"-test.short", "-test.run=^TestFast", "-test.parallel=2"}
+	got := testFlagsFromGOFLAGS("-trimpath -short -tags=integration -run=^TestFast -count=1 --parallel=2 -test.skip=Slow")
+	want := []string{"-test.short", "-test.run=^TestFast", "-test.parallel=2", "-test.skip=Slow"}
 	if !slices.Equal(got, want) {
 		t.Errorf("testFlagsFromGOFLAGS = %v, want %v", got, want)
 	}
@@ -386,19 +385,51 @@ func TestTheTestFlagsInGOFLAGSReachAChunksRun(t *testing.T) {
 // through. Each chunk would build and then fail its check; saying so once and not trying is cheaper
 // than failing every chunk.
 func TestABuildForAnotherMachineDoesNotShareBuilds(t *testing.T) {
-	if crossBuild("-trimpath") != "" {
-		t.Skip("this machine's environment already names another GOOS or GOARCH")
-	}
-	if crossBuild("-trimpath -exec=qemu") == "" {
-		t.Error("an -exec wrapper must turn shared builds off")
+	host := goEnvironment{GOOS: "linux", GOARCH: "amd64", GOHOSTOS: "linux", GOHOSTARCH: "amd64", GOFLAGS: "-trimpath"}
+	if reason := crossBuild(host); reason != "" {
+		t.Errorf("a build for this machine must share builds, got %q", reason)
 	}
 
-	other := "plan9"
-	if runtime.GOOS == other {
-		other = "linux"
+	for name, environment := range map[string]goEnvironment{
+		"another GOOS":   {GOOS: "plan9", GOARCH: "amd64", GOHOSTOS: "linux", GOHOSTARCH: "amd64"},
+		"another GOARCH": {GOOS: "linux", GOARCH: "arm", GOHOSTOS: "linux", GOHOSTARCH: "amd64"},
+		"an -exec":       {GOOS: "linux", GOARCH: "amd64", GOHOSTOS: "linux", GOHOSTARCH: "amd64", GOFLAGS: "-trimpath -exec=qemu"},
+	} {
+		if crossBuild(environment) == "" {
+			t.Errorf("%s must turn shared builds off", name)
+		}
 	}
-	t.Setenv("GOOS", other)
-	if crossBuild("") == "" {
-		t.Errorf("GOOS=%s on %s must turn shared builds off", other, runtime.GOOS)
+}
+
+// TestWhatGoEnvWroteReachesEveryGoCommand covers a setting made with `go env -w`, which the go
+// command reads from a file and this process does not. Building GOFLAGS from the process
+// environment alone replaced such a setting in every probe and trial, -tags included, and a chunk
+// would not have seen a -short the go command applied everywhere else.
+func TestWhatGoEnvWroteReachesEveryGoCommand(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the go command")
+	}
+
+	settings := filepath.Join(t.TempDir(), "env")
+	if err := os.WriteFile(settings, []byte("GOFLAGS=-tags=fromfile -short\n"), 0o600); err != nil {
+		t.Fatalf("writing the go env file must succeed, got error: %v", err)
+	}
+	t.Setenv("GOENV", settings)
+	t.Setenv("GOFLAGS", "")
+
+	environment, err := readGoEnvironment(t.TempDir())
+	if err != nil {
+		t.Fatalf("reading the go environment must succeed, got error: %v", err)
+	}
+	if environment.GOFLAGS != "-tags=fromfile -short" {
+		t.Fatalf("the go env file's GOFLAGS must be read, got %q", environment.GOFLAGS)
+	}
+
+	toolchain := Toolchain{GOFLAGS: environment.GOFLAGS}
+	if !slices.Contains(toolchain.environment(), "GOFLAGS=-tags=fromfile -short -trimpath") {
+		t.Errorf("every go command must extend what go env wrote, got %v", goflagsIn(toolchain.environment()))
+	}
+	if got := testFlagsFromGOFLAGS(toolchain.goflags()); !slices.Equal(got, []string{"-test.short"}) {
+		t.Errorf("a chunk's run must be given the -short go test would forward, got %v", got)
 	}
 }

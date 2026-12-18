@@ -93,8 +93,8 @@ var _ Prober = Toolchain{}
 //
 // Several packages share an invocation and one merged profile; nothing is mutated, so unlike a
 // trial no package can carry another's defect and none of them need be independent. A package
-// the shared invocation reached no verdict about, or whose coverage did not read, is probed again
-// on its own. That is what keeps a refusal — a nested module, a package the go command would not
+// the shared invocation reached no verdict about, whose tests did not pass, or whose coverage did
+// not read, is probed again on its own. That is what keeps a refusal — a nested module, a package the go command would not
 // load — from being blamed on its neighbours, and its own baseline from being one the batch
 // invented. A request under -against, which measures a package other than the one it tests, is
 // always probed alone.
@@ -147,6 +147,15 @@ func (t Toolchain) Probe(ctx context.Context, moduleDir string, requests []Probe
 		}
 
 		baseline := baselineFrom(moduleDir, request, report, elapsed, "")
+		// A member that ran and did not pass is asked again on its own. Its neighbours ran in the same
+		// invocation and possibly at the same moment, and a test that lost a port or a file to one of
+		// them fails for a reason that is not its own. Kept as failing, every mutant in the package is
+		// reported unmeasured and never tried, which hides whatever survivors it has.
+		if !baseline.NoTestFiles && !baseline.Passed {
+			baselines[index] = t.probeAlone(ctx, moduleDir, request)
+
+			continue
+		}
 		if measurable(baseline) {
 			if !profile.read {
 				profile.read = true

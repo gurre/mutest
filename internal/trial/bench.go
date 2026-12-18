@@ -331,6 +331,16 @@ func NewBench(ctx context.Context, options Options) (*Bench, error) {
 		Environment: append(slices.Clone(options.Environment), "GOTMPDIR="+temporary),
 	}
 
+	// What the go command will really use, `go env -w` included. Read only for the real toolchain: a
+	// substituted one runs no go command to be told.
+	var effective goEnvironment
+	var goErr error
+	if options.Tester == nil {
+		if effective, goErr = readGoEnvironment(options.Source); goErr == nil {
+			toolchain.GOFLAGS = effective.GOFLAGS
+		}
+	}
+
 	tester := options.Tester
 	prober := options.Prober
 	if tester == nil {
@@ -424,7 +434,10 @@ func NewBench(ctx context.Context, options Options) (*Bench, error) {
 	// -batch 1 is the diagnostic setting, every defect alone in a build of its own, and -against asks
 	// another suite about this package, which a chunk of this package's own tests cannot answer.
 	if options.Tester == nil && options.ChunkRunner == nil && options.Batch > 1 && options.PackageUnderTest == "" {
-		if reason := crossBuild(os.Getenv("GOFLAGS")); reason != "" {
+		if reason := crossBuild(effective); goErr != nil || reason != "" {
+			if goErr != nil {
+				reason = goErr.Error()
+			}
 			fmt.Fprintf(bench.notes, "%s, so test binaries cannot be run directly and every mutant gets a build of its own\n", reason)
 		} else {
 			bench.chunkRunner = toolchain
@@ -527,17 +540,9 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 
 	// Every package's tests have now been run unmutated and nothing is in flight, so what the go
 	// command has used is the unmutated build graph and nothing else. That is the moment the keep
-	// set means what it says — and, with nothing in flight, the one moment an eviction costs no
-	// pause, so whatever earlier sweeps left behind goes now rather than in the middle of this one.
+	// set means what it says.
 	if b.keeper != nil {
 		b.keeper.Retain()
-
-		if b.keeper.Due() {
-			if _, err := b.keeper.Trim(); err != nil {
-				b.stop(err)
-				b.halt()
-			}
-		}
 	}
 
 	var counter struct {
@@ -622,6 +627,19 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 		// the sweep ends. What a chunk of the package must reproduce is kept, and is two short lists.
 		guards[name] = guardFacts{tests: baseline.Tests, skipped: baseline.Skipped}
 		delete(baselines, name)
+	}
+
+	// Still nothing in flight: the one moment an eviction costs no pause, so whatever earlier sweeps
+	// left behind goes now rather than in the middle of this one. A cache too full to go on ends the
+	// sweep here, with every package's summary and nothing tried.
+	if b.keeper != nil && b.keeper.Due() {
+		if _, err := b.keeper.Trim(); err != nil {
+			b.stop(err)
+			b.halt()
+			b.interrupted(mutants, results)
+
+			return results, summaries
+		}
 	}
 
 	pending = b.settleInvalid(ctx, pending, results, settled)
@@ -718,6 +736,7 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 						Outcome: mutant.Errored,
 						Detail:  "the sweep ended before this defect was tried again on its own",
 					}
+					resettled(results[member.index])
 				}
 			}
 			b.interrupted(mutants, results)

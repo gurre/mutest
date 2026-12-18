@@ -808,3 +808,64 @@ func TestTheRealToolchainsBuildFailureIsRecognisedEitherWayItIsReported(t *testi
 		}
 	}
 }
+
+// TestAPackageThatFailedBesideItsNeighboursIsAskedAgainAlone covers interference in a shared probe.
+// Packages in one invocation run side by side, so a test can fail for a neighbour's reason — a port
+// or a file both use. Kept as failing, the package's mutants are all reported unmeasured and never
+// tried. Here the clash is a lock file: two packages each take it exclusively and hold it while a
+// second package does too, so together they fail and alone they pass.
+func TestAPackageThatFailedBesideItsNeighboursIsAskedAgainAlone(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the go command")
+	}
+
+	lock := filepath.Join(t.TempDir(), "shared.lock")
+	clash := `package %s
+
+import (
+	"os"
+	"testing"
+	"time"
+)
+
+func TestHoldsTheLock(t *testing.T) {
+	file, err := os.OpenFile(%q, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal("another package holds the lock")
+	}
+	defer os.Remove(%q)
+	defer file.Close()
+	time.Sleep(time.Second)
+}
+`
+	root := t.TempDir()
+	for _, name := range []string{"first", "second"} {
+		for file, body := range map[string]string{
+			name + ".go":      "package " + name + "\n",
+			name + "_test.go": fmt.Sprintf(clash, name, lock, lock),
+		} {
+			full := filepath.Join(root, name, file)
+			if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+				t.Fatalf("creating %s must succeed, got error: %v", file, err)
+			}
+			if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+				t.Fatalf("writing %s must succeed, got error: %v", file, err)
+			}
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example\n\ngo 1.23\n"), 0o600); err != nil {
+		t.Fatalf("writing go.mod must succeed, got error: %v", err)
+	}
+
+	profiles := t.TempDir()
+	baselines := Toolchain{Parallelism: 4}.Probe(context.Background(), root, []ProbeRequest{
+		{TestPackage: "first", ProfilePath: filepath.Join(profiles, "first.cover")},
+		{TestPackage: "second", ProfilePath: filepath.Join(profiles, "second.cover")},
+	})
+
+	for index, baseline := range baselines {
+		if !baseline.Passed {
+			t.Errorf("member %d passes on its own and must not be reported failing because a neighbour held its lock", index)
+		}
+	}
+}

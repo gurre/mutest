@@ -88,6 +88,11 @@ type Toolchain struct {
 	Parallelism int
 	// Environment is appended to the process environment for each run.
 	Environment []string
+	// GOFLAGS is the module's effective GOFLAGS as `go env` reports it, the process environment's and
+	// the go env file's alike. Empty means the process environment's alone. Every go command this
+	// toolchain runs gets it with -trimpath added, so a setting made with `go env -w` is extended
+	// rather than replaced, and a chunk's run is given the same test flags as go test would be.
+	GOFLAGS string
 	// TestToJSON is the toolchain's test2json, which a chunk's test binary is run through so its
 	// output reads exactly as go test -json's does. Empty where no chunk is ever run.
 	TestToJSON string
@@ -229,7 +234,7 @@ func (t Toolchain) environment() []string {
 	// itself and shares nothing with the others — the same work, once per worker. With it the
 	// copies produce byte-identical cache entries and the graph is built once for the sweep.
 	// It changes the file names recorded in debug output and nothing a verdict is read from.
-	flags := strings.TrimSpace(os.Getenv("GOFLAGS") + " -trimpath")
+	flags := strings.TrimSpace(t.goflags() + " -trimpath")
 
 	return append(append(os.Environ(), "GOFLAGS="+flags), t.Environment...)
 }
@@ -548,4 +553,40 @@ func sortedNames(set map[string]bool) []string {
 	sort.Strings(names)
 
 	return names
+}
+
+// goflags is the GOFLAGS this toolchain extends: the module's effective value when it was read,
+// the process environment's otherwise.
+func (t Toolchain) goflags() string {
+	if t.GOFLAGS != "" {
+		return t.GOFLAGS
+	}
+
+	return os.Getenv("GOFLAGS")
+}
+
+// goEnvironment is the part of `go env` a sweep acts on.
+type goEnvironment struct {
+	GOFLAGS, GOOS, GOARCH, GOHOSTOS, GOHOSTARCH string
+}
+
+// readGoEnvironment asks the go command, in the module, for the values it will actually use. The
+// process environment is not enough: `go env -w` writes them to a file the go command reads and
+// this process does not, so a GOFLAGS of -short or a GOOS set there would apply to every go test a
+// sweep runs and to nothing it runs itself.
+func readGoEnvironment(moduleDir string) (goEnvironment, error) {
+	command := exec.Command("go", "env", "-json", "GOFLAGS", "GOOS", "GOARCH", "GOHOSTOS", "GOHOSTARCH")
+	command.Dir = moduleDir
+
+	output, err := command.Output()
+	if err != nil {
+		return goEnvironment{}, fmt.Errorf("asking the go command for its environment: %w", err)
+	}
+
+	var found goEnvironment
+	if err := json.Unmarshal(output, &found); err != nil {
+		return goEnvironment{}, fmt.Errorf("reading the go command's environment: %w", err)
+	}
+
+	return found, nil
 }

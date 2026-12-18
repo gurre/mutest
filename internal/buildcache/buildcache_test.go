@@ -975,3 +975,42 @@ func TestTheKeepBoundaryIsTheGoCommandsRefreshInterval(t *testing.T) {
 		t.Error("an entry older than the refresh interval was not read by this sweep, and must be evictable")
 	}
 }
+
+// TestTheOutputOfAnActionThisSweepReadIsKept covers what the go command does not mark. It refreshes
+// an action record when it reads it, but an output only when it opens it, and a probe whose test
+// binary is cached already reads every dependency's record without opening a single archive. Those
+// archives look as old as an earlier sweep's leftovers; evicting them would leave the records
+// pointing at nothing and make the first trial recompile the whole graph.
+func TestTheOutputOfAnActionThisSweepReadIsKept(t *testing.T) {
+	record := digest(1, "a")
+	output := digest(2, "d")
+	unrelated := digest(3, "d")
+
+	directory := cacheLike(t,
+		cacheFile{name: record, size: 0, age: time.Minute},
+		cacheFile{name: output, size: 6 << 20, age: 3 * time.Hour},
+		cacheFile{name: unrelated, size: 6 << 20, age: 3 * time.Hour},
+	)
+	recordPath := filepath.Join(directory, record[:2], record)
+	line := fmt.Sprintf("v1 %s %s %20d %20d\n", strings.TrimSuffix(record, "-a"), strings.TrimSuffix(output, "-d"), 6<<20, time.Now().UnixNano())
+	if err := os.WriteFile(recordPath, []byte(line), 0o600); err != nil {
+		t.Fatalf("writing the action record: %v", err)
+	}
+	recent := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(recordPath, recent, recent); err != nil {
+		t.Fatalf("ageing the action record: %v", err)
+	}
+
+	cache, _ := opened(t, directory, 1)
+	cache.Retain()
+	if _, err := cache.Trim(); err != nil {
+		t.Fatalf("trimming: %v", err)
+	}
+
+	if !present(t, directory, output) {
+		t.Error("the output a read action record names must be kept")
+	}
+	if present(t, directory, unrelated) {
+		t.Error("an output no read record names, and nothing read, must still be evictable")
+	}
+}

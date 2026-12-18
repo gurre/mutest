@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -614,7 +613,7 @@ func (t Toolchain) RunChunk(ctx context.Context, moduleDir, packageDir, binary s
 	// measuring something else.
 	arguments := []string{"-t", "-p", importPath, binary,
 		"-test.v=test2json", "-test.paniconexit0", "-test.count=1", "-test.timeout=" + budget.String()}
-	arguments = append(arguments, testFlagsFromGOFLAGS(os.Getenv("GOFLAGS"))...)
+	arguments = append(arguments, testFlagsFromGOFLAGS(t.goflags())...)
 	command := exec.CommandContext(ctx, t.TestToJSON, arguments...) //nolint:gosec // the toolchain's own tool and a binary this sweep built
 	command.Dir = filepath.Join(moduleDir, filepath.FromSlash(packageDir))
 	command.Env = append(t.environment(), schema.Variable+"="+schema.Selecting(packageDir, member))
@@ -732,6 +731,10 @@ func reachesOutside(sources map[string][]byte) string {
 		{`"go/parser"`, "parse Go source"},
 		{`"go/build"`, "read Go packages from disk"},
 		{`"golang.org/x/tools/go/packages"`, "load Go packages from disk"},
+		{`"go/format"`, "format Go source"},
+		{`"go/scanner"`, "scan Go source"},
+		{`"golang.org/x/tools/go/analysis/analysistest"`, "run analyzers over Go source"},
+		{`"github.com/rogpeppe/go-internal/testscript"`, "run test scripts"},
 		{"runtime.Caller", "find their own files through the call stack"},
 	}
 
@@ -785,7 +788,8 @@ var forwardedTestFlags = []string{"short", "run", "skip", "parallel", "cpu", "sh
 func testFlagsFromGOFLAGS(goflags string) []string {
 	var flags []string
 	for _, field := range strings.Fields(goflags) {
-		name, value, valued := strings.Cut(strings.TrimLeft(field, "-"), "=")
+		// GOFLAGS accepts a test flag spelled either way, -short or -test.short.
+		name, value, valued := strings.Cut(strings.TrimPrefix(strings.TrimLeft(field, "-"), "test."), "=")
 		if !slices.Contains(forwardedTestFlags, name) {
 			continue
 		}
@@ -802,13 +806,14 @@ func testFlagsFromGOFLAGS(goflags string) []string {
 // crossBuild reports why a test binary built here could not be run directly, or "" when it can:
 // a GOOS or GOARCH other than this machine's, or an -exec wrapper, which go test would run it
 // through and a chunk's run does not.
-func crossBuild(goflags string) string {
-	for _, variable := range []struct{ name, host string }{{"GOOS", runtime.GOOS}, {"GOARCH", runtime.GOARCH}} {
-		if value := os.Getenv(variable.name); value != "" && value != variable.host {
-			return variable.name + " is " + value
-		}
+func crossBuild(environment goEnvironment) string {
+	if environment.GOOS != environment.GOHOSTOS {
+		return "GOOS is " + environment.GOOS
 	}
-	for _, field := range strings.Fields(goflags) {
+	if environment.GOARCH != environment.GOHOSTARCH {
+		return "GOARCH is " + environment.GOARCH
+	}
+	for _, field := range strings.Fields(environment.GOFLAGS) {
 		if field == "-exec" || strings.HasPrefix(field, "-exec=") {
 			return "GOFLAGS runs tests through -exec"
 		}

@@ -264,14 +264,17 @@ var %[2]s = func() int {
 `, packageName, selector, Variable, path.Clean(packageDir)+"="))
 }
 
-// The file name starts with a digit so it sorts before every file a package is likely to have. The
-// go command hands the compiler files in name order, and a package variable with no dependencies is
-// initialised in that order: first, so the selector is set before any other initialiser can reach
-// mutated code — including through an interface or a func value, which initialisation order does
-// not follow.
 // freeNames picks a selector identifier and a file name nothing in the package already uses. The
 // identifier is checked against the raw text of every file, which is stricter than it needs to be
 // and cannot miss a declaration.
+//
+// The file name starts with a digit so it sorts before nearly every file a package has. The go
+// command hands the compiler files in name order, and a package variable with no dependencies is
+// initialised in that order: first, so the selector is set before any other initialiser can reach
+// mutated code through an interface or a func value, which initialisation order does not follow.
+// Not quite every file: a name such as 00_x.go sorts earlier, and cgo's generated files come
+// first. An initialiser there that reached mutated code would run it unmutated, which only the
+// confirming trials would notice.
 func freeNames(sources map[string][]byte) (string, func(string) string) {
 	selector := "mutestActive"
 	for suffix := 1; ; suffix++ {
