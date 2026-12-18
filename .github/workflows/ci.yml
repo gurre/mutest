@@ -114,6 +114,11 @@ jobs:
         # every mutant that did not compile as one the tests caught. That looks like a better score,
         # which is the direction nobody investigates. Some of this package's mutants do not compile,
         # so a run that finds none of them has stopped recognising them.
+        #
+        # Most of those are now settled by the in-process type check before the go command sees
+        # them, so this step mostly proves that path end to end. Reading the go command's own
+        # report of a build failure on this toolchain is pinned by a test in the matrix above,
+        # which asks the real go command both ways it can say so.
         run: |
           invalid=$(grep -c '"outcome": "invalid"' mutants.json || true)
           echo "invalid mutants: $invalid"

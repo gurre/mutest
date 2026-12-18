@@ -113,6 +113,24 @@ func (s *scriptedProber) Probe(_ context.Context, _ string, requests []ProbeRequ
 	return baselines
 }
 
+// scriptedTypechecker rejects a stated set of mutants and records what it was asked about.
+type scriptedTypechecker struct {
+	rejected map[mutant.Mutant]bool
+	asked    []mutant.Mutant
+}
+
+func (s *scriptedTypechecker) Reject(_ context.Context, mutants []mutant.Mutant) []string {
+	s.asked = append(s.asked, mutants...)
+	reasons := make([]string, len(mutants))
+	for index, candidate := range mutants {
+		if s.rejected[candidate] {
+			reasons[index] = "stated"
+		}
+	}
+
+	return reasons
+}
+
 // runScenario is one generated sweep.
 type runScenario struct {
 	packages   []string
@@ -124,6 +142,7 @@ type runScenario struct {
 	probeBatch int
 	grouping   Grouper
 	cancelAt   int
+	rejected   map[mutant.Mutant]bool
 }
 
 // drawRunScenario draws packages, mutants that may or may not fit their file, a baseline and a
@@ -137,6 +156,7 @@ func drawRunScenario(t *rapid.T) runScenario {
 		batch:      rapid.IntRange(1, 4).Draw(t, "batch"),
 		probeBatch: rapid.IntRange(1, 4).Draw(t, "probe batch"),
 		cancelAt:   rapid.IntRange(0, 6).Draw(t, "cancel at invocation"),
+		rejected:   map[mutant.Mutant]bool{},
 	}
 
 	for _, name := range scenario.packages {
@@ -158,6 +178,9 @@ func drawRunScenario(t *rapid.T) runScenario {
 				Operator:    "generated",
 				Replacement: rapid.SampledFrom([]string{"", "X", "YZ"}).Draw(t, label+" replacement"),
 			})
+			if rapid.IntRange(0, 3).Draw(t, label+" rejected") == 0 {
+				scenario.rejected[scenario.mutants[len(scenario.mutants)-1]] = true
+			}
 		}
 
 		baseline := Baseline{Report: drawReport(t)}
@@ -205,6 +228,9 @@ func drawRunScenario(t *rapid.T) runScenario {
 func (s runScenario) expected(candidate mutant.Mutant) mutant.Outcome {
 	if outcome, _, decided := verdictFromBaseline(s.baselines[candidate.Site.Package], candidate); decided {
 		return outcome
+	}
+	if s.rejected[candidate] {
+		return mutant.Invalid
 	}
 	if candidate.Site.Offset+candidate.Site.Length > len(runSource(candidate.Site.Package)) {
 		return mutant.Errored
@@ -277,13 +303,15 @@ func TestARunSettlesEveryMutantByTheRulesAndLeavesEveryCopyAsItFoundIt(t *testin
 			}
 		}
 		prober := &scriptedProber{baselines: scenario.baselines, asked: map[string]int{}}
+		typechecker := &scriptedTypechecker{rejected: scenario.rejected}
 
 		bench, err := NewBench(context.Background(), Options{
-			Source:  root,
-			Scratch: outer.TempDir(),
-			Width:   scenario.width,
-			Tester:  tester,
-			Prober:  prober,
+			Source:      root,
+			Scratch:     outer.TempDir(),
+			Width:       scenario.width,
+			Tester:      tester,
+			Prober:      prober,
+			Typechecker: typechecker,
 		})
 		if err != nil {
 			t.Fatalf("preparing the bench must succeed, got error: %v", err)
@@ -330,6 +358,11 @@ func TestARunSettlesEveryMutantByTheRulesAndLeavesEveryCopyAsItFoundIt(t *testin
 		for _, name := range scenario.packages {
 			if want := map[bool]int{true: 1}[mutated[name]]; prober.asked[name] != want {
 				t.Fatalf("%s was probed %d times, want %d", name, prober.asked[name], want)
+			}
+		}
+		for _, asked := range typechecker.asked {
+			if _, _, decided := verdictFromBaseline(scenario.baselines[asked.Site.Package], asked); decided {
+				t.Fatalf("the typechecker was asked about %v, which the baseline had already settled", asked)
 			}
 		}
 		if prober.largest > scenario.probeBatch {

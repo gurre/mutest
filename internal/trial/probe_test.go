@@ -778,3 +778,33 @@ func TestABatchedProbeTheGoCommandRefusedCarriesTheRefusalForEveryMember(t *test
 		}
 	}
 }
+
+// TestTheRealToolchainsBuildFailureIsRecognisedEitherWayItIsReported covers recognising a build
+// failure from the go command itself, now that most mutants which do not compile are settled by the
+// in-process type check and never reach it. What still reaches it — a defect that breaks only a
+// test file, or one the type check could not answer for — must still be read as a build failure on
+// every toolchain: through FailedBuild where it is sent, and through the summary line where it is
+// not, which is Go 1.23 and any newer toolchain under GODEBUG=gotestjsonbuildtext=1. Read as a
+// failing test instead, a defect that never compiled is scored as caught.
+func TestTheRealToolchainsBuildFailureIsRecognisedEitherWayItIsReported(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the go command")
+	}
+
+	root := realModule(t, "subject", map[string]string{
+		"subject.go":      "package subject\n\nfunc Double(n int) int {\n\treturn n * 2\n}\n",
+		"subject_test.go": "package subject\n\nimport \"testing\"\n\nfunc TestDouble(t *testing.T) {\n\tif Double(\"two\") != 4 {\n\t\tt.Fatal(\"two doubled is four\")\n\t}\n}\n",
+	})
+
+	for _, environment := range [][]string{nil, {"GODEBUG=gotestjsonbuildtext=1"}} {
+		reports := Toolchain{Environment: environment}.Test(context.Background(), root, []string{"subject"})
+
+		report, reported := reports["subject"]
+		if !reported || !report.CompileFailed {
+			t.Errorf("with %v, a test file that does not compile must be a build failure, got reported %v %+v", environment, reported, report)
+		}
+		if outcomeOf(report) != mutant.Invalid {
+			t.Errorf("with %v, a build failure must be invalid, got %s", environment, outcomeOf(report))
+		}
+	}
+}

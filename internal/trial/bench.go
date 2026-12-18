@@ -25,6 +25,7 @@ import (
 
 	"github.com/gurre/mutest/internal/dependency"
 	"github.com/gurre/mutest/internal/mutant"
+	"github.com/gurre/mutest/internal/typecheck"
 )
 
 // Bench is a set of isolated module copies and the tester that runs in them.
@@ -62,6 +63,9 @@ type Bench struct {
 	//
 	// The scratch itself is not among them. The bench was given it and does not own it.
 	made []string
+	// typechecker settles mutants that do not compile before any trial. Nil sends every one to a
+	// trial.
+	typechecker Typechecker
 	// keeper bounds the build cache the trials fill. Nil leaves it unbounded, which is what a
 	// bench running a substituted tester wants.
 	keeper Keeper
@@ -163,6 +167,18 @@ type Grouper interface {
 
 var _ Grouper = dependency.Graph{}
 
+// Typechecker settles which mutants cannot compile, so that no trial is spent finding out.
+//
+// Declared here, next to its only caller, so the bench depends on the answer it needs rather than on
+// a type checker. The answer must be one-sided: a reason for a mutant that does compile drops a
+// defect from the findings as invalid, which hides a survivor. "" means "not certain", and sends the
+// mutant to a trial as if nothing had been asked.
+type Typechecker interface {
+	Reject(ctx context.Context, mutants []mutant.Mutant) []string
+}
+
+var _ Typechecker = typecheck.Module{}
+
 // PackageSummary is what a sweep learned about one package before it mutated anything.
 //
 // It names the facts a report renders rather than carrying the baseline they were read from. That
@@ -243,6 +259,11 @@ type Options struct {
 	Environment []string
 	// Keeper bounds what those go commands leave on disk. Nil leaves it unbounded.
 	Keeper Keeper
+	// Typechecker settles mutants that do not compile without a trial. Nil means the go toolchain's
+	// own export data and this binary's type checker, unless Tester was replaced — a substituted
+	// toolchain says whatever it is told, and a real type check beside it would not be testing the
+	// same thing.
+	Typechecker Typechecker
 }
 
 // NewBench prepares the copies and returns a bench ready to run trials.
@@ -317,10 +338,20 @@ func NewBench(ctx context.Context, options Options) (*Bench, error) {
 		probeBatch:       max(options.Batch, 1),
 		made:             []string{profiles, temporary},
 		keeper:           options.Keeper,
+		typechecker:      options.Typechecker,
 	}
 
 	if options.PackageUnderTest != "" {
 		bench.probeBatch = 1
+	}
+
+	if options.Tester == nil && options.Typechecker == nil {
+		bench.typechecker = typecheck.Module{
+			Dir:         options.Source,
+			Environment: toolchain.environment(),
+			Workers:     options.Width,
+			Notes:       os.Stderr,
+		}
 	}
 
 	// Under -against every trial runs the same suite, so there is nothing to group and grouping
@@ -533,6 +564,8 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 		// the sweep ends.
 		delete(baselines, name)
 	}
+
+	pending = b.settleInvalid(ctx, pending, results, settled)
 
 	queue := make(chan []assignment)
 
@@ -1224,4 +1257,41 @@ func copyFile(source, destination string, mode fs.FileMode) error {
 	}
 
 	return out.Close()
+}
+
+// settleInvalid asks the typechecker about every mutant still pending and settles the ones it
+// rejects as invalid, returning the rest. It runs before any trial is dispatched, so a mutant that
+// cannot compile costs a type check rather than a go command.
+func (b *Bench) settleInvalid(ctx context.Context, pending []assignment, results []mutant.Result, settled func(mutant.Result)) []assignment {
+	if b.typechecker == nil || len(pending) == 0 {
+		return pending
+	}
+
+	candidates := make([]mutant.Mutant, 0, len(pending))
+	for _, next := range pending {
+		candidates = append(candidates, next.mutant)
+	}
+
+	reasons := b.typechecker.Reject(ctx, candidates)
+	if len(reasons) != len(candidates) {
+		panic(fmt.Sprintf("a typechecker answered %d mutants with %d reasons", len(candidates), len(reasons)))
+	}
+
+	kept := make([]assignment, 0, len(pending))
+	for index, next := range pending {
+		if reasons[index] == "" {
+			kept = append(kept, next)
+
+			continue
+		}
+
+		results[next.index] = mutant.Result{
+			Mutant:  next.mutant,
+			Outcome: mutant.Invalid,
+			Detail:  "the mutated source does not compile: " + reasons[index],
+		}
+		settled(results[next.index])
+	}
+
+	return kept
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gurre/mutest/internal/mutant"
+	"github.com/gurre/mutest/internal/typecheck"
 )
 
 // The benchmarks in this file measure what a sweep costs the machine, in the two currencies a
@@ -230,6 +231,10 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 			},
 		}
 
+		// The bench builds this itself when it runs the real toolchain; given a metered one it has to
+		// be handed the same thing.
+		typechecker := typecheck.Module{Dir: root, Environment: metered.toolchain.environment(), Workers: width}
+
 		cpuBefore := childCPU(b)
 		started := time.Now()
 
@@ -241,6 +246,7 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 			Environment: []string{"GOCACHE=" + cache},
 			Tester:      metered,
 			Prober:      metered,
+			Typechecker: typechecker,
 		})
 		if err != nil {
 			b.Fatalf("preparing the bench must succeed, got error: %v", err)

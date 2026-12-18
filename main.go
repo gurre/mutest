@@ -372,6 +372,12 @@ tests — a package's suite is usually quick, and starting the go command and wo
 is most of the clock — so the invocation is what is worth economising, and it costs the same however
 many packages it names. -batch is how many share one.
 
+A defect that does not compile is found without a go command where that is certain: the package is
+type-checked here against the dependencies the go command compiled, once as it stands and once per
+defect, and only a package that checks cleanly as it stands can have a defect called invalid this
+way. Anything less certain — cgo, a language version newer than this binary, a package that does not
+check as it stands — goes to a trial and is said once.
+
 Vet is not run. go test reports a vet finding as a build failure, so a defect only vet objected to
 would be called invalid and dropped from the findings — and vet is a second type-check of every
 defect, paid on every trial, for an answer a sweep must not act on.

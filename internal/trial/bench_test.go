@@ -827,3 +827,31 @@ func TestABaselineThatRanOutOfTimeSaysSoInItsSummary(t *testing.T) {
 		t.Error("a baseline that ran out of time must say so in the summary, or it reads as a failing suite")
 	}
 }
+
+// TestAMutantTheTypecheckerRejectsCostsNoInvocation covers what settling invalid mutants up front
+// is for: a defect that cannot compile is answered by the type check alone, without a go command,
+// and is reported as invalid with the type checker's reason.
+func TestAMutantTheTypecheckerRejectsCostsNoInvocation(t *testing.T) {
+	tester := &recordingTester{report: Report{Passed: true}}
+	rejected := aMutant()
+	bench, err := NewBench(context.Background(), Options{
+		Source:      module(t, "package subject\n"),
+		Scratch:     t.TempDir(),
+		Width:       1,
+		Tester:      tester,
+		Typechecker: &scriptedTypechecker{rejected: map[mutant.Mutant]bool{rejected: true}},
+	})
+	if err != nil {
+		t.Fatalf("preparing the bench must succeed, got error: %v", err)
+	}
+	defer bench.Close()
+
+	results, _ := bench.Run(context.Background(), []mutant.Mutant{rejected}, nil)
+
+	if len(tester.seen) != 0 {
+		t.Errorf("a rejected mutant must cost no invocation, got %d", len(tester.seen))
+	}
+	if results[0].Outcome != mutant.Invalid || !strings.Contains(results[0].Detail, "stated") {
+		t.Errorf("a rejected mutant must be invalid with the reason, got %s %q", results[0].Outcome, results[0].Detail)
+	}
+}
