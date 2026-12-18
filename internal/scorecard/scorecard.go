@@ -349,7 +349,9 @@ func Tabulate(results []mutant.Result, suites []Suite) Scorecard {
 	card.ErroredReasons = orderedReasons(errored)
 
 	// Source order, then operator and replacement: several mutants share a site (guard-always
-	// beside guard-never), and ordering them by site alone would leave them in arrival order.
+	// beside guard-never), and ordering them by site alone would leave them in arrival order. The
+	// remaining fields break what ties are left, so no two distinct survivors ever compare equal
+	// and the order never depends on the order the trials settled in.
 	sort.Slice(card.Survivors, func(i, j int) bool {
 		left, right := card.Survivors[i].Mutant, card.Survivors[j].Mutant
 		if earlier(left.Site, right.Site) || earlier(right.Site, left.Site) {
@@ -358,8 +360,17 @@ func Tabulate(results []mutant.Result, suites []Suite) Scorecard {
 		if left.Operator != right.Operator {
 			return left.Operator < right.Operator
 		}
+		if left.Replacement != right.Replacement {
+			return left.Replacement < right.Replacement
+		}
+		if left.Site.Func != right.Site.Func {
+			return left.Site.Func < right.Site.Func
+		}
+		if left.Site.Offset != right.Site.Offset {
+			return left.Site.Offset < right.Site.Offset
+		}
 
-		return left.Replacement < right.Replacement
+		return left.Original < right.Original
 	})
 
 	// After the sort, so the guards come out in the survivors' own order rather than the order
