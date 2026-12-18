@@ -46,32 +46,35 @@ module it measures.
 This is mutest run against one of its own packages:
 
 ```
-killed 165   survived 98   timed out 0   invalid 31
-untested 0   unreached 21   unmeasured 0   errored 0
+killed 209   survived 112   timed out 0   invalid 32
+untested 0   unreached 4   unmeasured 0   errored 0
 accepted 0
 
-reach           92.6%  (263 of 284 sites any test runs)
-mutation score  62.7%  (165 of 263 sites they run, they notice)
+reach           98.8%  (321 of 325 sites any test runs)
+mutation score  65.1%  (209 of 321 sites they run, they notice)
 
-this suite would notice 58.1% of the defects mutest can describe
+this suite would notice 64.3% of the defects mutest can describe
 
 by operator (worst first):
-     0.0%     0/1     arithmetic-assign
      0.0%     0/1     error-swallow
-    18.8%     3/16    argument-swap
-    30.8%     4/13    conditional-boundary
-    55.6%     5/9     arithmetic
+    23.8%     5/21    conditional-boundary
+    30.8%     8/26    argument-swap
+    50.0%     2/4     loop-control
+    52.4%    11/21    negate-conditional
    ...
-   100.0%     4/4     remove-negation
+   100.0%    18/18    assign-drop
+   100.0%    10/10    case-empty
+   ...
+   100.0%     3/3     remove-negation
 
-code a test enters but does not finish (6 functions) — each line is a case nobody added to a test
+code a test enters but does not finish (2 functions) — each line is a case nobody added to a test
 that already exists:
-     7 sites  internal/scorecard/scorecard.go:465  orderedGaps
-     7 sites  internal/scorecard/scorecard.go:587  Scorecard.WriteTo
+     2 sites  internal/scorecard/scorecard.go:370  Tabulate
+     2 sites  internal/scorecard/scorecard.go:724  countingWriter.Write
 
-survivors (98) — each line is a defect a test ran past without objecting:
-  internal/scorecard/scorecard.go:85:13 [arithmetic] "*" -> "/"
-      return 100 * float64(r.Reached) / float64(total)
+survivors (112) — each line is a defect a test ran past without objecting:
+  internal/scorecard/scorecard.go:225:3 [field-omit] "Survivors:          []mutant.Result{},\n\t\t" -> ""
+      Survivors:          []mutant.Result{},
 ```
 
 ## What it reports
