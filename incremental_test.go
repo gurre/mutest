@@ -132,6 +132,11 @@ func TestMergingReportsEveryDefectAndKeepsTheFreshBaselines(t *testing.T) {
 	if sizes["done"] != 1 || sizes["half"] != 2 {
 		t.Errorf("want each package sized by every defect it has, got %v", sizes)
 	}
+	// The fresh baseline is half's and the kept one done's; the report must not order them by which
+	// was which, or a cached sweep's report differs from a fresh one's about the same code.
+	if len(suites) != 2 || suites[0].Package != "done" || suites[1].Package != "half" {
+		t.Errorf("want the baselines in package order whatever their source, got %v", suites)
+	}
 
 	// The ledger reads its file once, when it is opened, so what was kept is read by reopening it.
 	reopened, err := ledger.Open(book.Path(), prints)

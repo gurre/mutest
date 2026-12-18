@@ -273,16 +273,15 @@ func (s *settlement) merge(fresh []mutant.Result, freshSuites []scorecard.Suite)
 		suites = append(suites, found)
 	}
 
-	cached := make([]string, 0, len(s.cachedSuites))
-	for pkg := range s.cachedSuites {
-		cached = append(cached, pkg)
-	}
-	slices.Sort(cached)
-	for _, pkg := range cached {
-		found := s.cachedSuites[pkg]
+	for pkg, found := range s.cachedSuites {
 		found.Mutants = s.enumerated[pkg]
 		suites = append(suites, found)
 	}
+
+	// By package, whichever were fresh: the report lists what it learned about each package in the
+	// order it is given them, and a report that reordered itself depending on what was reused would
+	// read as a change when nothing changed.
+	slices.SortFunc(suites, func(a, b scorecard.Suite) int { return strings.Compare(a.Package, b.Package) })
 
 	return results, suites
 }
