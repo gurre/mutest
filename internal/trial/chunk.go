@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -120,6 +121,24 @@ func (b *Bench) layChunks(pending []assignment, guards map[string]guardFacts) ([
 
 			continue
 		}
+
+		if reason := reachesOutside(sources); reason != "" {
+			fmt.Fprintf(b.notes, "  the tests of %s %s, which a shared build cannot show them mutated, so each defect there gets a build of its own\n", name, reason)
+			standalone = append(standalone, group...)
+
+			continue
+		}
+
+		// Only what the type check is sure compiles may share a build; the rest stay as they were.
+		eligible := group[:0:0]
+		for _, next := range group {
+			if next.compiles {
+				eligible = append(eligible, next)
+			} else {
+				standalone = append(standalone, next)
+			}
+		}
+		group = eligible
 
 		mutants := make([]mutant.Mutant, 0, len(group))
 		for _, next := range group {
@@ -400,7 +419,7 @@ func (b *Bench) chunkFailed(ctx context.Context, work *chunkWork, enqueue func(j
 		return
 	}
 
-	fmt.Fprintf(os.Stderr, "  %d mutants of %s could not share a build (%s); each is tried on its own\n",
+	fmt.Fprintf(b.notes, "  %d mutants of %s could not share a build (%s); each is tried on its own\n",
 		len(work.members), work.packageDir, firstLine(reason))
 
 	for _, member := range work.members {
@@ -433,7 +452,7 @@ func (b *Bench) reconcile(chunks []*chunkWork, confirmations map[int]mutant.Resu
 			continue
 		}
 
-		fmt.Fprintf(os.Stderr, "  %s was %s in a shared build and %s on its own; every shared verdict in %s is tried again on its own, and this is a bug worth reporting\n",
+		fmt.Fprintf(b.notes, "  %s was %s in a shared build and %s on its own; every shared verdict in %s is tried again on its own, and this is a bug worth reporting\n",
 			standalone.Mutant, results[index].Outcome, standalone.Outcome, standalone.Mutant.Site.Package)
 		results[index] = standalone
 		distrusted[standalone.Mutant.Site.Package] = true
@@ -514,7 +533,7 @@ func (t Toolchain) RunChunk(ctx context.Context, moduleDir, packageDir, binary s
 	command := exec.CommandContext(ctx, t.TestToJSON, "-t", "-p", importPath, binary, //nolint:gosec // the toolchain's own tool and a binary this sweep built
 		"-test.v=test2json", "-test.paniconexit0", "-test.count=1", "-test.timeout="+budget.String())
 	command.Dir = filepath.Join(moduleDir, filepath.FromSlash(packageDir))
-	command.Env = append(t.environment(), schema.Variable+"="+strconv.Itoa(member))
+	command.Env = append(t.environment(), schema.Variable+"="+schema.Selecting(packageDir, member))
 
 	stream := streams.Get().(*bytes.Buffer)
 	stream.Reset()
@@ -604,7 +623,7 @@ func (b *Bench) prepareChunks(scratch string, toolchain *Toolchain) error {
 
 	tool, err := resolveTestToJSON(directory, toolchain.environment())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "could not find the toolchain's test2json, so every mutant gets a build of its own: %v\n", err)
+		fmt.Fprintf(b.notes, "could not find the toolchain's test2json, so every mutant gets a build of its own: %v\n", err)
 		b.chunkRunner = nil
 
 		return nil
@@ -613,4 +632,33 @@ func (b *Bench) prepareChunks(scratch string, toolchain *Toolchain) error {
 	b.chunkRunner = *toolchain
 
 	return nil
+}
+
+// reachesOutside says how a package's tests look past their own test binary, or "" when they do
+// not appear to. A shared build is written into a copy, built and put back before any member runs,
+// so a test that runs the go command over the package, parses its source, or finds its own file
+// through the call stack sees the package unmutated — where a build of that one defect would have
+// shown it the defect. Judged by what the test files import and call, which errs towards keeping a
+// package out of shared builds: that costs speed, and the other way costs a verdict.
+func reachesOutside(sources map[string][]byte) string {
+	signs := []struct{ text, says string }{
+		{`"os/exec"`, "start other programs"},
+		{`"go/parser"`, "parse Go source"},
+		{`"go/build"`, "read Go packages from disk"},
+		{`"golang.org/x/tools/go/packages"`, "load Go packages from disk"},
+		{"runtime.Caller", "find their own files through the call stack"},
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(sources)) {
+		if !strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		for _, sign := range signs {
+			if bytes.Contains(sources[name], []byte(sign.text)) {
+				return sign.says
+			}
+		}
+	}
+
+	return ""
 }

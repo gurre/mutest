@@ -110,11 +110,11 @@ func TestARejectedMutantNeverBuilds(t *testing.T) {
 		mutants = append(mutants, found...)
 	}
 
-	reasons := Module{Dir: root, Workers: 4}.Reject(context.Background(), mutants)
+	answers := Module{Dir: root, Workers: 4}.Check(context.Background(), mutants)
 
 	var mu sync.Mutex
 	var group sync.WaitGroup
-	rejected, missed := 0, 0
+	rejected, missed, compiled := 0, 0, 0
 	limit := make(chan struct{}, 8)
 
 	for index, candidate := range mutants {
@@ -130,19 +130,27 @@ func TestARejectedMutantNeverBuilds(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 
-			switch {
-			case reasons[index] != "" && compiles:
-				t.Errorf("%s was rejected (%s) but the compiler builds it", candidate, reasons[index])
-			case reasons[index] != "":
+			switch answer := answers[index].(type) {
+			case Rejected:
 				rejected++
-			case !compiles:
+				if compiles {
+					t.Errorf("%s was rejected (%s) but the compiler builds it", candidate, answer.Reason)
+				}
+			case Compiles:
+				compiled++
+				// The other direction matters too now: a mutant said to compile may share a build,
+				// and one that does not compile there costs the whole chunk its build.
+				if !compiles {
+					t.Errorf("%s was said to compile but the compiler rejects it", candidate)
+				}
+			case Unchecked:
 				missed++
 			}
 		}()
 	}
 	group.Wait()
 
-	t.Logf("%d mutants: %d rejected in-process, %d the compiler rejected that were left to a trial", len(mutants), rejected, missed)
+	t.Logf("%d mutants: %d rejected, %d said to compile, %d left unchecked", len(mutants), rejected, compiled, missed)
 	if rejected == 0 {
 		t.Fatal("the fixture holds mutants that do not compile, so a checker that rejects none is not checking")
 	}
@@ -176,8 +184,8 @@ func TestAnIdentityEditIsNeverRejected(t *testing.T) {
 			Offset:  rapid.IntRange(0, len(source)).Draw(t, "offset"),
 		}}
 
-		if reason := check.reject(candidate); reason != "" {
-			t.Fatalf("an edit that changes nothing at offset %d was rejected: %s", candidate.Site.Offset, reason)
+		if answer := check.reject(candidate); answer != (Compiles{}) {
+			t.Fatalf("an edit that changes nothing at offset %d must compile, got %#v", candidate.Site.Offset, answer)
 		}
 	})
 }
@@ -211,11 +219,11 @@ func TestAPackageThatDoesNotCheckAsItStandsRejectsNothing(t *testing.T) {
 	}
 
 	var notes bytes.Buffer
-	reasons := Module{Dir: root, Notes: &notes}.Reject(context.Background(), mutants)
+	answers := Module{Dir: root, Notes: &notes}.Check(context.Background(), mutants)
 
-	for index, reason := range reasons {
-		if reason != "" {
-			t.Errorf("mutant %d in a package that does not check as it stands was rejected: %s", index, reason)
+	for index, answer := range answers {
+		if answer != (Unchecked{}) {
+			t.Errorf("mutant %d in a package that does not check as it stands must be unchecked, got %#v", index, answer)
 		}
 	}
 	for _, name := range []string{"broken", "usescgo"} {
@@ -239,9 +247,9 @@ func TestTheModulesRootPackageIsCheckedToo(t *testing.T) {
 		Replacement: `"n"`,
 	}
 
-	reasons := Module{Dir: root}.Reject(context.Background(), []mutant.Mutant{broken})
+	answers := Module{Dir: root}.Check(context.Background(), []mutant.Mutant{broken})
 
-	if reasons[0] == "" {
+	if _, rejected := answers[0].(Rejected); !rejected {
 		t.Error("adding a string to an int in the root package must be rejected")
 	}
 }

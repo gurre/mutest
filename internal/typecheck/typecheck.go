@@ -60,15 +60,19 @@ type Module struct {
 	Notes io.Writer
 }
 
-// Reject reports, for each mutant, why its package does not compile with it applied, or "" when
-// that is not certain. The result has one entry per mutant, in order.
+// Check answers, for each mutant, whether its package compiles with it applied. The result has one
+// answer per mutant, in order, and an answer this package could not give with certainty is
+// Unchecked rather than either of the others.
 //
 // Example:
 //
-//	reasons := typecheck.Module{Dir: root}.Reject(ctx, mutants)
-//	if reasons[0] != "" { ... the first mutant does not compile ... }
-func (m Module) Reject(ctx context.Context, mutants []mutant.Mutant) []string {
-	reasons := make([]string, len(mutants))
+//	answers := typecheck.Module{Dir: root}.Check(ctx, mutants)
+//	if rejected, ok := answers[0].(typecheck.Rejected); ok { ... rejected.Reason ... }
+func (m Module) Check(ctx context.Context, mutants []mutant.Mutant) []Answer {
+	reasons := make([]Answer, len(mutants))
+	for index := range reasons {
+		reasons[index] = Unchecked{}
+	}
 	if m.Dir == "" || len(mutants) == 0 {
 		return reasons
 	}
@@ -353,19 +357,19 @@ func newPackageCheck(fileSet *token.FileSet, imports types.Importer, target list
 }
 
 // reject checks the package with one mutant applied.
-func (c *packageCheck) reject(candidate mutant.Mutant) string {
+func (c *packageCheck) reject(candidate mutant.Mutant) Answer {
 	// A mutant's file is always in its package's directory, which is where the go command read it.
 	full := filepath.Join(c.dir, filepath.Base(filepath.FromSlash(candidate.Site.File)))
 	original, ok := c.sources[full]
 	if !ok {
 		// A file the go command did not list for this build; the enumerator should not have
 		// produced it, and a trial is the safe answer.
-		return ""
+		return Unchecked{}
 	}
 
 	mutated, err := candidate.Apply(original)
 	if err != nil {
-		return ""
+		return Unchecked{}
 	}
 
 	files := make([]*ast.File, len(c.files))
@@ -374,7 +378,7 @@ func (c *packageCheck) reject(candidate mutant.Mutant) string {
 	parsed, err := parser.ParseFile(c.fileSet, full, mutated, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
 		// The unmutated file parsed, so the defect is what does not.
-		return firstLine(err.Error())
+		return Rejected{Reason: firstLine(err.Error())}
 	}
 	for index, name := range c.names {
 		if name == full {
@@ -382,7 +386,11 @@ func (c *packageCheck) reject(candidate mutant.Mutant) string {
 		}
 	}
 
-	return c.typeCheck(files)
+	if problem := c.typeCheck(files); problem != "" {
+		return Rejected{Reason: problem}
+	}
+
+	return Compiles{}
 }
 
 // typeCheck returns the first type error, or "" when there is none.
@@ -425,3 +433,25 @@ func importerFor(exports map[string]string) (*token.FileSet, types.Importer) {
 		return os.Open(export) //nolint:gosec // a path the go command named in the build cache
 	})
 }
+
+// Answer is what the type check says about one mutant: Compiles, Rejected or Unchecked.
+type Answer interface{ answer() }
+
+// Compiles means the package type-checks with the mutant applied. It is as certain as a rejection,
+// and is what lets a mutant share a build with others: a chunk carries the original text beside the
+// mutated one, so a mutant that only fails because it left something unused would compile there.
+type Compiles struct{}
+
+// Rejected means the package type-checks unmutated and not with the mutant applied.
+type Rejected struct {
+	// Reason is the first type error.
+	Reason string
+}
+
+// Unchecked means this package could not answer: the package itself did not check cleanly, or
+// uses cgo, or the go command could not be asked. The mutant is left to a trial of its own.
+type Unchecked struct{}
+
+func (Compiles) answer()  {}
+func (Rejected) answer()  {}
+func (Unchecked) answer() {}

@@ -3,6 +3,8 @@ package schema
 import (
 	"bytes"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -111,7 +113,7 @@ func TestEveryMutantIsLaidOutExactlyOnce(t *testing.T) {
 					t.Fatalf("member %d of a chunk is wrapped %d times, want once", id+1, count)
 				}
 			}
-			if _, ok := chunk.Files["subject/zz_mutestActive.go"]; !ok {
+			if _, ok := chunk.Files["subject/0_mutestActive.go"]; !ok {
 				t.Fatalf("a chunk must declare its selector, got files %v", keys(chunk.Files))
 			}
 		}
@@ -261,5 +263,30 @@ func TestWhatNoChunkCanCarryIsLeftStandalone(t *testing.T) {
 	}
 	if len(layout.Chunks) != 1 || !slices.Equal(layout.Chunks[0].Members, []int{3}) {
 		t.Errorf("the comparison in the function body must be carried, got %+v", layout.Chunks)
+	}
+}
+
+// TestAConditionInsideAnotherIsLeftStandalone covers wraps that would nest. A condition inside a
+// function literal inside another condition is a statement of its own, so both get a wrap and the
+// inner one sits inside the outer; splicing them corrupts the file and costs the package its chunk.
+// The contained one is tried standalone instead, and the containing one keeps its wrap.
+func TestAConditionInsideAnotherIsLeftStandalone(t *testing.T) {
+	source := "package subject\n\nimport \"slices\"\n\nfunc F(xs []int) bool {\n\tif slices.IndexFunc(xs, func(x int) bool { return x > 2 }) >= 0 {\n\t\treturn true\n\t}\n\n\treturn false\n}\n"
+	at := func(text string) int { return strings.Index(source, text) }
+	mutants := []mutant.Mutant{
+		{Site: mutant.Site{Package: "subject", File: "subject/subject.go", Offset: at("x > 2") + 2, Length: 1}, Replacement: ">="},
+		{Site: mutant.Site{Package: "subject", File: "subject/subject.go", Offset: at(">= 0"), Length: 2}, Replacement: ">"},
+	}
+
+	layout := Lay(map[string][]byte{"subject/subject.go": []byte(source)}, mutants)
+
+	if !slices.Equal(layout.Standalone, []int{0}) {
+		t.Errorf("the condition inside the function literal must be standalone, got %v", layout.Standalone)
+	}
+	if len(layout.Chunks) != 1 || !slices.Equal(layout.Chunks[0].Members, []int{1}) {
+		t.Fatalf("the containing condition must keep its wrap, got %d chunks", len(layout.Chunks))
+	}
+	if _, err := parser.ParseFile(token.NewFileSet(), "subject.go", layout.Chunks[0].Files["subject/subject.go"], 0); err != nil {
+		t.Errorf("the chunk's file must still parse, got %v", err)
 	}
 }

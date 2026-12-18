@@ -1,6 +1,7 @@
 package trial
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"sync/atomic"
@@ -97,7 +98,9 @@ func TestChunksReachTheVerdictsEachDefectReachesInABuildOfItsOwn(t *testing.T) {
 		t.Skip("sweeps a generated module twice with the go command")
 	}
 
-	shape := fixtureShape{packages: 2, shared: true}
+	// Chained, so the second package's tests run the first package's code: a defect of the first
+	// switched on while the second is tested would change the second's verdict.
+	shape := fixtureShape{packages: 2, shared: true, chained: true}
 	root := t.TempDir()
 	writeFixture(t, root, shape, 0)
 
@@ -120,6 +123,8 @@ func TestChunksReachTheVerdictsEachDefectReachesInABuildOfItsOwn(t *testing.T) {
 		if (bench.chunkRunner != nil) != (batch > 1) {
 			t.Fatalf("chunks must be on exactly when the batch allows sharing, got runner %v at batch %d", bench.chunkRunner != nil, batch)
 		}
+		var notes bytes.Buffer
+		bench.notes = &notes
 		counting := &countingChunkRunner{inner: bench.chunkRunner}
 		if bench.chunkRunner != nil {
 			bench.chunkRunner = counting
@@ -132,6 +137,12 @@ func TestChunksReachTheVerdictsEachDefectReachesInABuildOfItsOwn(t *testing.T) {
 
 		if batch > 1 && counting.members.Load() == 0 {
 			t.Error("no mutant was run in a chunk, so this compared the standalone path with itself")
+		}
+		// Agreement alone is not enough: a chunk that disagreed with its confirming trial has its
+		// package tried again alone, so the final verdicts would agree even with a chunk that was
+		// wrong. Nothing may have needed saying.
+		if notes.Len() > 0 {
+			t.Errorf("a sound sweep of this module must not fall back or disagree, but said:\n%s", notes.String())
 		}
 
 		if bench.chunks != "" {

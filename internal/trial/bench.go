@@ -69,6 +69,9 @@ type Bench struct {
 	chunkRunner ChunkRunner
 	// chunks is where chunk binaries are written, inside the scratch.
 	chunks string
+	// notes is where the bench says, as it happens, that it fell back from a faster path or found its
+	// paths disagreeing. A field rather than os.Stderr so a test can assert that nothing was said.
+	notes io.Writer
 	// typechecker settles mutants that do not compile before any trial. Nil sends every one to a
 	// trial.
 	typechecker Typechecker
@@ -173,14 +176,16 @@ type Grouper interface {
 
 var _ Grouper = dependency.Graph{}
 
-// Typechecker settles which mutants cannot compile, so that no trial is spent finding out.
+// Typechecker says which mutants compile, so that no trial is spent finding out that one does not
+// and no chunk is built around one that does not.
 //
 // Declared here, next to its only caller, so the bench depends on the answer it needs rather than on
-// a type checker. The answer must be one-sided: a reason for a mutant that does compile drops a
-// defect from the findings as invalid, which hides a survivor. "" means "not certain", and sends the
-// mutant to a trial as if nothing had been asked.
+// a type checker. Both certain answers must be right: a rejection of a mutant that compiles drops a
+// defect from the findings as invalid, which hides a survivor, and a mutant said to compile that
+// does not would be given a verdict in a chunk when on its own it is invalid. Unchecked sends the
+// mutant to a trial of its own, as if nothing had been asked.
 type Typechecker interface {
-	Reject(ctx context.Context, mutants []mutant.Mutant) []string
+	Check(ctx context.Context, mutants []mutant.Mutant) []typecheck.Answer
 }
 
 var _ Typechecker = typecheck.Module{}
@@ -350,6 +355,7 @@ func NewBench(ctx context.Context, options Options) (*Bench, error) {
 		keeper:           options.Keeper,
 		typechecker:      options.Typechecker,
 		chunkRunner:      options.ChunkRunner,
+		notes:            os.Stderr,
 	}
 
 	if options.PackageUnderTest != "" {
@@ -768,6 +774,10 @@ type assignment struct {
 	index  int
 	mutant mutant.Mutant
 	budget time.Duration
+	// compiles records that the type check is certain this mutant compiles, which is what a mutant
+	// needs to share a chunk: a chunk keeps the original text beside the mutated one, so a mutant that
+	// fails only by leaving something unused would compile there and be given a verdict it cannot have.
+	compiles bool
 	// confirming marks a chunk member also tried the standalone way, whose verdict confirms the
 	// chunk's rather than standing as the result.
 	confirming bool
@@ -1303,9 +1313,9 @@ func copyFile(source, destination string, mode fs.FileMode) error {
 	return out.Close()
 }
 
-// settleInvalid asks the typechecker about every mutant still pending and settles the ones it
-// rejects as invalid, returning the rest. It runs before any trial is dispatched, so a mutant that
-// cannot compile costs a type check rather than a go command.
+// settleInvalid asks the typechecker about every mutant still pending, settles the ones it rejects
+// as invalid, and returns the rest marked with whether they certainly compile. It runs before any
+// trial is dispatched, so a mutant that cannot compile costs a type check rather than a go command.
 func (b *Bench) settleInvalid(ctx context.Context, pending []assignment, results []mutant.Result, settled func(mutant.Result)) []assignment {
 	if b.typechecker == nil || len(pending) == 0 {
 		return pending
@@ -1316,25 +1326,29 @@ func (b *Bench) settleInvalid(ctx context.Context, pending []assignment, results
 		candidates = append(candidates, next.mutant)
 	}
 
-	reasons := b.typechecker.Reject(ctx, candidates)
-	if len(reasons) != len(candidates) {
-		panic(fmt.Sprintf("a typechecker answered %d mutants with %d reasons", len(candidates), len(reasons)))
+	answers := b.typechecker.Check(ctx, candidates)
+	if len(answers) != len(candidates) {
+		panic(fmt.Sprintf("a typechecker answered %d mutants with %d answers", len(candidates), len(answers)))
 	}
 
 	kept := make([]assignment, 0, len(pending))
 	for index, next := range pending {
-		if reasons[index] == "" {
+		switch answer := answers[index].(type) {
+		case typecheck.Rejected:
+			results[next.index] = mutant.Result{
+				Mutant:  next.mutant,
+				Outcome: mutant.Invalid,
+				Detail:  "the mutated source does not compile: " + answer.Reason,
+			}
+			settled(results[next.index])
+		case typecheck.Compiles:
+			next.compiles = true
 			kept = append(kept, next)
-
-			continue
+		case typecheck.Unchecked:
+			kept = append(kept, next)
+		default:
+			panic(fmt.Sprintf("a typechecker gave an answer this bench does not know: %#v", answer))
 		}
-
-		results[next.index] = mutant.Result{
-			Mutant:  next.mutant,
-			Outcome: mutant.Invalid,
-			Detail:  "the mutated source does not compile: " + reasons[index],
-		}
-		settled(results[next.index])
 	}
 
 	return kept

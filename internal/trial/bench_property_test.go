@@ -17,6 +17,7 @@ import (
 
 	"github.com/gurre/mutest/internal/coverage"
 	"github.com/gurre/mutest/internal/mutant"
+	"github.com/gurre/mutest/internal/typecheck"
 )
 
 // runPackageNames are the packages a generated sweep spreads its mutants over.
@@ -120,16 +121,17 @@ type scriptedTypechecker struct {
 	asked    []mutant.Mutant
 }
 
-func (s *scriptedTypechecker) Reject(_ context.Context, mutants []mutant.Mutant) []string {
+func (s *scriptedTypechecker) Check(_ context.Context, mutants []mutant.Mutant) []typecheck.Answer {
 	s.asked = append(s.asked, mutants...)
-	reasons := make([]string, len(mutants))
+	answers := make([]typecheck.Answer, len(mutants))
 	for index, candidate := range mutants {
+		answers[index] = typecheck.Compiles{}
 		if s.rejected[candidate] {
-			reasons[index] = "stated"
+			answers[index] = typecheck.Rejected{Reason: "stated"}
 		}
 	}
 
-	return reasons
+	return answers
 }
 
 // runScenario is one generated sweep.
@@ -172,7 +174,7 @@ func (s *scriptedChunkRunner) BuildChunk(_ context.Context, moduleDir string, pa
 		named[packageDir] = true
 	}
 	for _, name := range s.scenario.packages {
-		matches, _ := filepath.Glob(filepath.Join(moduleDir, name, "zz_mutestActive*.go"))
+		matches, _ := filepath.Glob(filepath.Join(moduleDir, name, "0_mutestActive*.go"))
 		if written := len(matches) > 0; written != named[name] {
 			s.violations = append(s.violations, fmt.Sprintf("building %v, the selector in %s was written %v", packageDirs, name, written))
 		}
@@ -199,7 +201,7 @@ func (s *scriptedChunkRunner) RunChunk(_ context.Context, moduleDir, packageDir,
 	defer s.mu.Unlock()
 
 	s.runs++
-	matches, _ := filepath.Glob(filepath.Join(moduleDir, packageDir, "zz_mutestActive*.go"))
+	matches, _ := filepath.Glob(filepath.Join(moduleDir, packageDir, "0_mutestActive*.go"))
 	if len(matches) > 0 {
 		s.violations = append(s.violations, fmt.Sprintf("a chunk of %s ran in a copy still holding its source", packageDir))
 	}
