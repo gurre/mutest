@@ -2,7 +2,10 @@ package trial
 
 import (
 	"context"
+	"os"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gurre/mutest/internal/mutant"
 	"github.com/gurre/mutest/internal/mutation"
@@ -82,4 +85,98 @@ func TestARealSweepOfTheFixtureReachesEveryVerdict(t *testing.T) {
 			t.Errorf("%s: got %s (%s), want %s", result.Mutant, result.Outcome, result.Detail, wanted[index])
 		}
 	}
+}
+
+// TestChunksReachTheVerdictsEachDefectReachesInABuildOfItsOwn covers the end-to-end claim of
+// carrying several mutants in one build, against the real go command: a whole generated module is
+// swept twice, once with chunks and once with -batch 1, where every defect is tried alone in a build
+// of its own, and every mutant must come back with the same outcome both times. It also checks that
+// no chunk binary outlives its chunk, since a sweep has one per chunk and they are tens of megabytes.
+func TestChunksReachTheVerdictsEachDefectReachesInABuildOfItsOwn(t *testing.T) {
+	if testing.Short() {
+		t.Skip("sweeps a generated module twice with the go command")
+	}
+
+	shape := fixtureShape{packages: 2, shared: true}
+	root := t.TempDir()
+	writeFixture(t, root, shape, 0)
+
+	var mutants []mutant.Mutant
+	for index := range shape.packages {
+		found, err := mutation.Generate(root, fixturePackage(index))
+		if err != nil {
+			t.Fatalf("enumerating the fixture must succeed, got error: %v", err)
+		}
+		mutants = append(mutants, found...)
+	}
+
+	sweep := func(batch int) []mutant.Result {
+		bench, err := NewBench(context.Background(), Options{Source: root, Scratch: t.TempDir(), Width: 4, Batch: batch})
+		if err != nil {
+			t.Fatalf("preparing the bench must succeed, got error: %v", err)
+		}
+		defer bench.Close()
+
+		if (bench.chunkRunner != nil) != (batch > 1) {
+			t.Fatalf("chunks must be on exactly when the batch allows sharing, got runner %v at batch %d", bench.chunkRunner != nil, batch)
+		}
+		counting := &countingChunkRunner{inner: bench.chunkRunner}
+		if bench.chunkRunner != nil {
+			bench.chunkRunner = counting
+		}
+
+		results, _ := bench.Run(context.Background(), mutants, nil)
+		if err := bench.Fault(); err != nil {
+			t.Fatalf("the sweep must run to the end, got fault: %v", err)
+		}
+
+		if batch > 1 && counting.members.Load() == 0 {
+			t.Error("no mutant was run in a chunk, so this compared the standalone path with itself")
+		}
+
+		if bench.chunks != "" {
+			left, err := os.ReadDir(bench.chunks)
+			if err != nil {
+				t.Fatalf("reading the chunk directory must succeed, got error: %v", err)
+			}
+			for _, entry := range left {
+				if entry.Name() != "test2json" {
+					t.Errorf("a chunk binary outlived its chunk: %s", entry.Name())
+				}
+			}
+		}
+
+		return results
+	}
+
+	chunked := sweep(8)
+	alone := sweep(1)
+
+	counts := map[mutant.Outcome]int{}
+	for index := range mutants {
+		counts[chunked[index].Outcome]++
+		if chunked[index].Outcome != alone[index].Outcome {
+			t.Errorf("%s: %s with chunks, %s alone", mutants[index], chunked[index].Outcome, alone[index].Outcome)
+		}
+	}
+	t.Logf("%d mutants agree: %v", len(mutants), counts)
+}
+
+// countingChunkRunner counts the member runs a chunk runner makes, so a test can tell chunks were
+// used at all.
+type countingChunkRunner struct {
+	inner   ChunkRunner
+	members atomic.Int64
+}
+
+func (c *countingChunkRunner) BuildChunk(ctx context.Context, moduleDir string, packageDirs []string, outputDir string) error {
+	return c.inner.BuildChunk(ctx, moduleDir, packageDirs, outputDir)
+}
+
+func (c *countingChunkRunner) RunChunk(ctx context.Context, moduleDir, packageDir, binary string, member int, budget time.Duration) Reports {
+	if member > 0 {
+		c.members.Add(1)
+	}
+
+	return c.inner.RunChunk(ctx, moduleDir, packageDir, binary, member, budget)
 }

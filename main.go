@@ -221,7 +221,7 @@ func commandLine(options *settings) *flag.FlagSet {
 	set.DurationVar(&options.budget, "budget", 2*time.Minute, "how long one package's tests may run before the mutant counts as caught by a hang")
 	set.DurationVar(&options.limit, "limit", 0, "stop the whole sweep after this long and report what finished; unfinished defects are untried, and the exit status is non-zero; 0 means no limit")
 	set.StringVar(&options.results, "results", "", "write the full result set here as JSON, and each verdict to the same path plus \"l\" as it lands")
-	set.IntVar(&options.batch, "batch", defaultBatch, "how many mutants, or unmutated packages, share one invocation of the go command; 1 gives each its own")
+	set.IntVar(&options.batch, "batch", defaultBatch, "how many mutants, or unmutated packages, share one invocation of the go command; 1 gives each defect a build of its own")
 	set.StringVar(&options.against, "against", "", "run this package's tests for every mutant, instead of the mutant's own package")
 	set.BoolVar(&options.cool, "cool", false, "run gently enough to keep a laptop's fans off: a quarter of the cores unless the worker count is given, at the lowest scheduling priority; it takes longer, so pair it with -limit")
 	set.BoolVar(&options.why, "why", false, "print the reasoning behind the defaults, which -h leaves out to stay short")
@@ -377,6 +377,19 @@ type-checked here against the dependencies the go command compiled, once as it s
 defect, and only a package that checks cleanly as it stands can have a defect called invalid this
 way. Anything less certain — cgo, a language version newer than this binary, a package that does not
 check as it stands — goes to a trial and is said once.
+
+Most defects sit inside a condition, and those of one package are compiled into a single test binary
+together, each switched on at run time by a number the binary reads from its environment. The binary
+is then run once per defect: one compile and one link for the package rather than one per defect,
+which is most of what a trial costs. Each condition is rewritten to evaluate exactly one version of
+itself, the defect's or the original, so a defect with a side effect still runs it once.
+
+Two checks stand between that and a wrong verdict. Before anything is read from such a binary it is
+run with nothing switched on, and must run the package's tests exactly as the unmutated run did; a
+test that counts allocations or reads a function's name can tell the rewrite is there, and its
+package goes back to one build per defect. And the first of every twenty defects is also tried in a
+build of its own: a disagreement keeps that verdict, tries every other defect of the package the
+same way, and is reported as a bug. -batch 1 turns sharing a build off.
 
 Vet is not run. go test reports a vet finding as a build failure, so a defect only vet objected to
 would be called invalid and dropped from the findings — and vet is a second type-check of every

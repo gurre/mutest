@@ -314,3 +314,19 @@ binary. Two packages are recompiled per defect. On macOS a freshly linked binary
 
 Tier shares over this module's 2971 mutants (operators mapped provisionally): inlineCondition
 about 54%, inlineStatement about 12%, functionCopy about a third.
+
+## Results so far (same machine, 6 runs, medians unless stated)
+
+| Step | Change | Effect |
+|------|--------|--------|
+| 1a | -vet=off | cpu-s/mutant −22% both shapes; vet-only findings no longer hide survivors |
+| 1b | probes share invocations | cpu-s/mutant −17% on sixteen packages; probe invocations −75% |
+| 1c, 1d | module path once; leaner copies | skipped: below measurement, and a trade-off for suites that call git |
+| 2 | in-process type check | invocations −14%, cpu −4% on one package; neutral on sixteen |
+| 4 (a, d) | shared builds of conditions, across packages | one package: cpu −50%, cache −66%; sixteen packages × 12: cpu −38%, cache −53% |
+
+By hand, this module's internal/mutant (43 mutants) and internal/coverage (148): CPU −35% and −57%,
+identical verdicts to -batch 1, no disagreements. Phase 4 ran before Phase 3, because shared builds
+cut both pains; Phase 3 is re-gated on what remains. The private build cache on the author's machine
+held 28.8 GiB classed as kept: the keep set is whatever exists when probes finish, so earlier sweeps'
+trial output is reclassified as kept and never evicted. That is Phase 3's first target.

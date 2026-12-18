@@ -88,6 +88,9 @@ type Toolchain struct {
 	Parallelism int
 	// Environment is appended to the process environment for each run.
 	Environment []string
+	// TestToJSON is the toolchain's test2json, which a chunk's test binary is run through so its
+	// output reads exactly as go test -json's does. Empty where no chunk is ever run.
+	TestToJSON string
 }
 
 var _ Tester = Toolchain{}

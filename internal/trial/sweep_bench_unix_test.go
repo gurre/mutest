@@ -113,6 +113,8 @@ type sweepMeter struct {
 	probes           int
 	probeWall        time.Duration
 	probeInvocations int
+	chunkBuilds      int
+	binaryRuns       int
 	invocations      int
 	testElapsed      time.Duration
 	// overhead is, per invocation, its wall clock less the longest any one package's tests ran:
@@ -178,6 +180,35 @@ func (t meteredToolchain) WithBudget(budget time.Duration) Tester {
 	return t
 }
 
+// BuildChunk is a go command like any trial's, and is counted with them as an invocation.
+func (t meteredToolchain) BuildChunk(ctx context.Context, moduleDir string, packageDirs []string, outputDir string) error {
+	t.meter.mu.Lock()
+	t.meter.trialStarting()
+	t.meter.mu.Unlock()
+
+	err := t.toolchain.BuildChunk(ctx, moduleDir, packageDirs, outputDir)
+
+	t.meter.mu.Lock()
+	defer t.meter.mu.Unlock()
+
+	t.meter.invocations++
+	t.meter.chunkBuilds++
+
+	return err
+}
+
+// RunChunk runs a test binary and no go command, so it is counted on its own.
+func (t meteredToolchain) RunChunk(ctx context.Context, moduleDir, packageDir, binary string, member int, budget time.Duration) Reports {
+	reports := t.toolchain.RunChunk(ctx, moduleDir, packageDir, binary, member, budget)
+
+	t.meter.mu.Lock()
+	defer t.meter.mu.Unlock()
+
+	t.meter.binaryRuns++
+
+	return reports
+}
+
 func (t meteredToolchain) Probe(ctx context.Context, moduleDir string, requests []ProbeRequest) []Baseline {
 	started := time.Now()
 	baselines := t.toolchain.Probe(ctx, moduleDir, requests)
@@ -201,6 +232,8 @@ type sweepCost struct {
 	trialCPU      time.Duration
 	probes        int
 	probeCalls    int
+	chunkBuilds   int
+	binaryRuns    int
 	probeWall     time.Duration
 	invocations   int
 	testElapsed   time.Duration
@@ -220,6 +253,10 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 	root := b.TempDir()
 	writeFixture(b, root, shape, int(benchSalt.Add(1)))
 	mutants := fixtureMutants(b, root, shape, perPackage)
+	testToJSON, err := resolveTestToJSON(b.TempDir(), Toolchain{}.environment())
+	if err != nil {
+		b.Fatalf("finding test2json must succeed, got error: %v", err)
+	}
 
 	sweep := func() sweepCost {
 		meter := &sweepMeter{b: b, cache: cache}
@@ -234,6 +271,7 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 		// The bench builds this itself when it runs the real toolchain; given a metered one it has to
 		// be handed the same thing.
 		typechecker := typecheck.Module{Dir: root, Environment: metered.toolchain.environment(), Workers: width}
+		metered.toolchain.TestToJSON = testToJSON
 
 		cpuBefore := childCPU(b)
 		started := time.Now()
@@ -247,6 +285,7 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 			Tester:      metered,
 			Prober:      metered,
 			Typechecker: typechecker,
+			ChunkRunner: metered,
 		})
 		if err != nil {
 			b.Fatalf("preparing the bench must succeed, got error: %v", err)
@@ -280,6 +319,8 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 			trialCPU:      trialCPU,
 			probes:        meter.probes,
 			probeCalls:    meter.probeInvocations,
+			chunkBuilds:   meter.chunkBuilds,
+			binaryRuns:    meter.binaryRuns,
 			probeWall:     meter.probeWall,
 			invocations:   meter.invocations,
 			testElapsed:   meter.testElapsed,
@@ -309,6 +350,8 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 		total.trialCPU += cost.trialCPU
 		total.probes += cost.probes
 		total.probeCalls += cost.probeCalls
+		total.chunkBuilds += cost.chunkBuilds
+		total.binaryRuns += cost.binaryRuns
 		total.probeWall += cost.probeWall
 		total.invocations += cost.invocations
 		total.testElapsed += cost.testElapsed
@@ -326,6 +369,8 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 	b.ReportMetric(perMutant(float64(total.cacheNewFiles)), "cache-files/mutant")
 	b.ReportMetric(perMutant(milliseconds(total.wall)), "ms/mutant")
 	b.ReportMetric(perMutant(float64(total.invocations)), "invocations/mutant")
+	b.ReportMetric(perMutant(float64(total.chunkBuilds)), "chunk-builds/mutant")
+	b.ReportMetric(perMutant(float64(total.binaryRuns)), "binary-runs/mutant")
 	b.ReportMetric(perMutant(milliseconds(total.overhead)), "go-overhead-ms/mutant")
 	b.ReportMetric(perMutant(milliseconds(total.testElapsed)), "test-ms/mutant")
 	b.ReportMetric(milliseconds(total.setup)/float64(b.N), "setup-ms")
@@ -346,9 +391,11 @@ func BenchmarkSweepOnePackage(b *testing.B) {
 }
 
 // BenchmarkSweepManyPackages measures the whole-module workload: sixteen independent packages
-// sharing one dependency, where batching and probing are what a sweep is made of.
+// sharing one dependency, twelve mutants each, where batching, probing and chunks all apply. Twelve
+// rather than a token few, because a real module has dozens of mutants per package and a benchmark
+// with three would measure a sweep nobody runs.
 func BenchmarkSweepManyPackages(b *testing.B) {
-	benchmarkSweep(b, manyPackages, 3, 4)
+	benchmarkSweep(b, manyPackages, 12, 4)
 }
 
 // actionRecord is the part of one entry of the go command's -debug-actiongraph output read here.

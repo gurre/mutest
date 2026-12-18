@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"pgregory.net/rapid"
 
@@ -22,9 +23,9 @@ import (
 var runPackageNames = []string{"p0", "p1", "p2", "p3", "p4"}
 
 // runSource is the one file each generated package holds. Five lines, so a coverage block can
-// leave some of them unreached.
+// leave some of them unreached, and one comparison, so a chunk can carry a mutant of it.
 func runSource(name string) string {
-	return "package " + name + "\n\nfunc F() int {\n\treturn 1\n}\n"
+	return "package " + name + "\n\nfunc F(n int) bool {\n\treturn n > 1\n}\n"
 }
 
 // scriptedTester answers each package with a stated report, and checks on every invocation what
@@ -133,39 +134,136 @@ func (s *scriptedTypechecker) Reject(_ context.Context, mutants []mutant.Mutant)
 
 // runScenario is one generated sweep.
 type runScenario struct {
-	packages   []string
-	mutants    []mutant.Mutant
-	baselines  map[string]Baseline
-	reports    map[string]Report
-	width      int
-	batch      int
-	probeBatch int
-	grouping   Grouper
-	cancelAt   int
-	rejected   map[mutant.Mutant]bool
+	packages    []string
+	mutants     []mutant.Mutant
+	baselines   map[string]Baseline
+	reports     map[string]Report
+	width       int
+	batch       int
+	sharedBatch int
+	grouping    Grouper
+	cancelAt    int
+	rejected    map[mutant.Mutant]bool
+	// chunked turns chunks on, and chunkFault says how each package's chunk misbehaves: "" not at
+	// all, "build" fails to build, "guard" runs its unmutated tests differently, "lie" reports a
+	// verdict for every member that differs from the standalone one.
+	chunked    bool
+	chunkFault map[string]string
+}
+
+// scriptedChunkRunner builds nothing and answers every run from the scenario, misbehaving where the
+// scenario says to. It checks, at build time, that the chunk is written into the copy it was handed
+// and into nothing else.
+type scriptedChunkRunner struct {
+	mu         sync.Mutex
+	scenario   runScenario
+	builds     int
+	runs       int
+	violations []string
+}
+
+func (s *scriptedChunkRunner) BuildChunk(_ context.Context, moduleDir string, packageDirs []string, outputDir string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.builds++
+	named := map[string]bool{}
+	for _, packageDir := range packageDirs {
+		named[packageDir] = true
+	}
+	for _, name := range s.scenario.packages {
+		matches, _ := filepath.Glob(filepath.Join(moduleDir, name, "zz_mutestActive*.go"))
+		if written := len(matches) > 0; written != named[name] {
+			s.violations = append(s.violations, fmt.Sprintf("building %v, the selector in %s was written %v", packageDirs, name, written))
+		}
+	}
+
+	var failed error
+	for _, packageDir := range packageDirs {
+		if s.scenario.chunkFault[packageDir] == "build" {
+			failed = fmt.Errorf("scripted build failure in %s", packageDir)
+
+			continue
+		}
+		// The binary the go command would write, named as it names one.
+		if err := os.WriteFile(filepath.Join(outputDir, packageDir+".test"), nil, 0o600); err != nil {
+			s.violations = append(s.violations, fmt.Sprintf("writing a stand-in binary: %v", err))
+		}
+	}
+
+	return failed
+}
+
+func (s *scriptedChunkRunner) RunChunk(_ context.Context, moduleDir, packageDir, _ string, member int, _ time.Duration) Reports {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.runs++
+	matches, _ := filepath.Glob(filepath.Join(moduleDir, packageDir, "zz_mutestActive*.go"))
+	if len(matches) > 0 {
+		s.violations = append(s.violations, fmt.Sprintf("a chunk of %s ran in a copy still holding its source", packageDir))
+	}
+
+	// A chunk that did not build has nothing to run, and one whose unmutated run disagreed must not
+	// have a member's verdict read from it.
+	if fault := s.scenario.chunkFault[packageDir]; fault == "build" || (fault == "guard" && member > 0) {
+		s.violations = append(s.violations, fmt.Sprintf("a chunk of %s ran member %d after its %s failed", packageDir, member, fault))
+	}
+
+	baseline := s.scenario.baselines[packageDir]
+	if member == 0 {
+		guard := Report{Passed: true, Tests: baseline.Tests, Skipped: baseline.Skipped}
+		if s.scenario.chunkFault[packageDir] == "guard" {
+			guard.Passed = false
+		}
+
+		return Reports{packageDir: guard}
+	}
+
+	truth, reported := s.scenario.reports[packageDir]
+	if s.scenario.chunkFault[packageDir] == "lie" {
+		// A verdict whose outcome differs from the truth's whatever the truth was.
+		lie := Report{Passed: !truth.Passed || truth.CompileFailed || truth.NoTestFiles || truth.TimedOut}
+		if !reported {
+			lie = Report{Passed: true}
+		}
+
+		return Reports{packageDir: lie}
+	}
+	if !reported {
+		return Reports{}
+	}
+
+	return Reports{packageDir: truth}
 }
 
 // drawRunScenario draws packages, mutants that may or may not fit their file, a baseline and a
 // trial report per package, a width, a batch size, a linking mode and whether to interrupt.
 func drawRunScenario(t *rapid.T) runScenario {
 	scenario := runScenario{
-		packages:   rapid.SliceOfNDistinct(rapid.SampledFrom(runPackageNames), 1, len(runPackageNames), rapid.ID[string]).Draw(t, "packages"),
-		baselines:  map[string]Baseline{},
-		reports:    map[string]Report{},
-		width:      rapid.IntRange(1, 3).Draw(t, "width"),
-		batch:      rapid.IntRange(1, 4).Draw(t, "batch"),
-		probeBatch: rapid.IntRange(1, 4).Draw(t, "probe batch"),
-		cancelAt:   rapid.IntRange(0, 6).Draw(t, "cancel at invocation"),
-		rejected:   map[mutant.Mutant]bool{},
+		packages:    rapid.SliceOfNDistinct(rapid.SampledFrom(runPackageNames), 1, len(runPackageNames), rapid.ID[string]).Draw(t, "packages"),
+		baselines:   map[string]Baseline{},
+		reports:     map[string]Report{},
+		width:       rapid.IntRange(1, 3).Draw(t, "width"),
+		batch:       rapid.IntRange(1, 4).Draw(t, "batch"),
+		sharedBatch: rapid.IntRange(1, 4).Draw(t, "probe batch"),
+		cancelAt:    rapid.IntRange(0, 6).Draw(t, "cancel at invocation"),
+		rejected:    map[mutant.Mutant]bool{},
+		chunked:     rapid.Bool().Draw(t, "chunked"),
+		chunkFault:  map[string]string{},
 	}
 
 	for _, name := range scenario.packages {
 		source := runSource(name)
 		for index := range rapid.IntRange(0, 4).Draw(t, name+" mutants") {
 			label := fmt.Sprintf("%s mutant %d", name, index)
-			// Up to three bytes past the end, so some mutants cannot be applied at all.
+			// Up to three bytes past the end, so some mutants cannot be applied at all; or, half the
+			// time, the comparison, which is the one site a chunk can carry.
 			offset := rapid.IntRange(0, len(source)+3).Draw(t, label+" offset")
 			length := rapid.IntRange(0, 3).Draw(t, label+" length")
+			if rapid.Bool().Draw(t, label+" on the comparison") {
+				offset, length = strings.Index(source, ">"), 1
+			}
 			scenario.mutants = append(scenario.mutants, mutant.Mutant{
 				Site: mutant.Site{
 					Package: name,
@@ -183,10 +281,15 @@ func drawRunScenario(t *rapid.T) runScenario {
 			}
 		}
 
-		baseline := Baseline{Report: drawReport(t)}
-		baseline.Failed = nil
-		if rapid.Bool().Draw(t, name+" refused") {
-			baseline.ToolchainFailure = "go: refused"
+		// Half the packages are healthy, because only a healthy package has mutants left for a trial
+		// or a chunk to answer; drawn flags alone make one in sixteen.
+		baseline := Baseline{Report: Report{Passed: true, Tests: []string{"TestF"}}}
+		if rapid.Bool().Draw(t, name+" unhealthy") {
+			baseline = Baseline{Report: drawReport(t)}
+			baseline.Failed = nil
+			if rapid.Bool().Draw(t, name+" refused") {
+				baseline.ToolchainFailure = "go: refused"
+			}
 		}
 		if rapid.Bool().Draw(t, name+" partly unreached") {
 			first := rapid.IntRange(1, 5).Draw(t, name+" unreached from")
@@ -204,6 +307,10 @@ func drawRunScenario(t *rapid.T) runScenario {
 			report.FailedBuild = ""
 			scenario.reports[name] = report
 		}
+	}
+
+	for _, name := range scenario.packages {
+		scenario.chunkFault[name] = rapid.SampledFrom([]string{"", "", "build", "guard", "lie"}).Draw(t, name+" chunk fault")
 	}
 
 	switch rapid.SampledFrom([]string{"none", "nothing linked", "random"}).Draw(t, "linking") {
@@ -304,6 +411,11 @@ func TestARunSettlesEveryMutantByTheRulesAndLeavesEveryCopyAsItFoundIt(t *testin
 		}
 		prober := &scriptedProber{baselines: scenario.baselines, asked: map[string]int{}}
 		typechecker := &scriptedTypechecker{rejected: scenario.rejected}
+		var chunkRunner ChunkRunner
+		scripted := &scriptedChunkRunner{scenario: scenario}
+		if scenario.chunked {
+			chunkRunner = scripted
+		}
 
 		bench, err := NewBench(context.Background(), Options{
 			Source:      root,
@@ -312,12 +424,13 @@ func TestARunSettlesEveryMutantByTheRulesAndLeavesEveryCopyAsItFoundIt(t *testin
 			Tester:      tester,
 			Prober:      prober,
 			Typechecker: typechecker,
+			ChunkRunner: chunkRunner,
 		})
 		if err != nil {
 			t.Fatalf("preparing the bench must succeed, got error: %v", err)
 		}
 		defer bench.Close()
-		bench.batch, bench.grouping, bench.probeBatch = scenario.batch, scenario.grouping, scenario.probeBatch
+		bench.batch, bench.grouping, bench.sharedBatch = scenario.batch, scenario.grouping, scenario.sharedBatch
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -338,6 +451,9 @@ func TestARunSettlesEveryMutantByTheRulesAndLeavesEveryCopyAsItFoundIt(t *testin
 			observed.done[done] = true
 		})
 
+		for _, violation := range scripted.violations {
+			t.Fatalf("%s", violation)
+		}
 		for _, wrong := range observed.wrong {
 			t.Fatalf("%s", wrong)
 		}
@@ -365,8 +481,8 @@ func TestARunSettlesEveryMutantByTheRulesAndLeavesEveryCopyAsItFoundIt(t *testin
 				t.Fatalf("the typechecker was asked about %v, which the baseline had already settled", asked)
 			}
 		}
-		if prober.largest > scenario.probeBatch {
-			t.Fatalf("a probe carried %d packages, more than the probe batch of %d", prober.largest, scenario.probeBatch)
+		if prober.largest > scenario.sharedBatch {
+			t.Fatalf("a probe carried %d packages, more than the probe batch of %d", prober.largest, scenario.sharedBatch)
 		}
 		if len(summaries) != len(mutated) {
 			t.Fatalf("got %d package summaries for %d mutated packages", len(summaries), len(mutated))
@@ -397,8 +513,14 @@ func TestARunSettlesEveryMutantByTheRulesAndLeavesEveryCopyAsItFoundIt(t *testin
 		if !interrupted && len(observed.done) != len(scenario.mutants) {
 			t.Fatalf("observer heard about %d of %d settled mutants", len(observed.done), len(scenario.mutants))
 		}
-		if invocations := tester.calls; invocations > len(scenario.mutants) {
-			t.Fatalf("%d invocations for %d mutants: more than one per mutant", invocations, len(scenario.mutants))
+		// One standalone invocation per mutant at most, and two with chunks on: a sampled chunk member
+		// is also tried on its own to confirm the chunk, and once more if the chunk then falls back.
+		perMutant := 1
+		if scenario.chunked {
+			perMutant = 2
+		}
+		if invocations := tester.calls; invocations > perMutant*len(scenario.mutants) {
+			t.Fatalf("%d invocations for %d mutants: more than %d per mutant", invocations, len(scenario.mutants), perMutant)
 		}
 	})
 }

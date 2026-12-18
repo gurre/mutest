@@ -45,10 +45,11 @@ type Bench struct {
 	// packageUnderTest overrides which package's tests are run, for asking whether some other
 	// suite would notice a defect in this one.
 	packageUnderTest string
-	// probeBatch is how many packages at most share one probe. Nothing is mutated during a probe, so
-	// unlike a trial it needs no independence between them; only -against, which measures another
-	// package's coverage, keeps every probe to itself.
-	probeBatch int
+	// sharedBatch is how many packages at most share one invocation where they need not be
+	// independent of each other: a probe, where nothing is mutated, and a chunk build, whose mutants
+	// are all switched off until a run names one. Only -against, which measures another package's
+	// coverage, keeps every probe to itself.
+	sharedBatch int
 	// batch is how many mutants at most share one invocation of the tester. One is the old
 	// behaviour, and the only safe setting when nothing is known about what links what.
 	batch int
@@ -63,6 +64,11 @@ type Bench struct {
 	//
 	// The scratch itself is not among them. The bench was given it and does not own it.
 	made []string
+	// chunkRunner builds and runs chunks: several mutants of a package in one test binary. Nil tries
+	// every mutant the standalone way.
+	chunkRunner ChunkRunner
+	// chunks is where chunk binaries are written, inside the scratch.
+	chunks string
 	// typechecker settles mutants that do not compile before any trial. Nil sends every one to a
 	// trial.
 	typechecker Typechecker
@@ -259,6 +265,10 @@ type Options struct {
 	Environment []string
 	// Keeper bounds what those go commands leave on disk. Nil leaves it unbounded.
 	Keeper Keeper
+	// ChunkRunner builds several mutants of a package into one test binary and runs it once per
+	// mutant. Nil means the go toolchain when Tester was not replaced and Batch is above one, and
+	// no chunks at all otherwise: -batch 1 tries every defect alone, in a build of its own.
+	ChunkRunner ChunkRunner
 	// Typechecker settles mutants that do not compile without a trial. Nil means the go toolchain's
 	// own export data and this binary's type checker, unless Tester was replaced — a substituted
 	// toolchain says whatever it is told, and a real type check beside it would not be testing the
@@ -335,14 +345,15 @@ func NewBench(ctx context.Context, options Options) (*Bench, error) {
 		budget:           options.Budget,
 		packageUnderTest: options.PackageUnderTest,
 		batch:            options.Batch,
-		probeBatch:       max(options.Batch, 1),
+		sharedBatch:      max(options.Batch, 1),
 		made:             []string{profiles, temporary},
 		keeper:           options.Keeper,
 		typechecker:      options.Typechecker,
+		chunkRunner:      options.ChunkRunner,
 	}
 
 	if options.PackageUnderTest != "" {
-		bench.probeBatch = 1
+		bench.sharedBatch = 1
 	}
 
 	if options.Tester == nil && options.Typechecker == nil {
@@ -400,6 +411,20 @@ func NewBench(ctx context.Context, options Options) (*Bench, error) {
 			_ = bench.Close()
 
 			return nil, fmt.Errorf("preparing a module copy: %w", err)
+		}
+	}
+
+	// Chunks are on wherever the real toolchain runs and -batch allows sharing an invocation at all:
+	// -batch 1 is the diagnostic setting, every defect alone in a build of its own, and -against asks
+	// another suite about this package, which a chunk of this package's own tests cannot answer.
+	if options.Tester == nil && options.ChunkRunner == nil && options.Batch > 1 && options.PackageUnderTest == "" {
+		bench.chunkRunner = toolchain
+	}
+	if bench.chunkRunner != nil {
+		if err := bench.prepareChunks(options.Scratch, &toolchain); err != nil {
+			_ = bench.Close()
+
+			return nil, err
 		}
 	}
 
@@ -514,6 +539,8 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 		observe(done, len(mutants), result)
 	}
 
+	guards := map[string]guardFacts{}
+
 	// Everything the baseline already answers is settled here, before a single trial is dispatched,
 	// so the trials that remain are exactly the ones whose outcome is not already known.
 	var pending []assignment
@@ -561,36 +588,30 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 		// Every question this package's coverage profile can answer has now been asked: a trial
 		// judges a mutant by running the tests, never by looking at the profile again. Dropping it
 		// here is what keeps one package's profile alive at a time rather than all of them until
-		// the sweep ends.
+		// the sweep ends. What a chunk of the package must reproduce is kept, and is two short lists.
+		guards[name] = guardFacts{tests: baseline.Tests, skipped: baseline.Skipped}
 		delete(baselines, name)
 	}
 
 	pending = b.settleInvalid(ctx, pending, results, settled)
 
-	queue := make(chan []assignment)
+	chunks, pending := b.layChunks(pending, guards)
 
-	var group sync.WaitGroup
-	for _, moduleDir := range b.copies {
-		group.Add(1)
+	var confirmed struct {
+		sync.Mutex
+		results map[int]mutant.Result
+	}
+	confirmed.results = map[int]mutant.Result{}
+	record := func(finished settledTrial) {
+		if finished.confirming {
+			confirmed.Lock()
+			confirmed.results[finished.index] = finished.result
+			confirmed.Unlock()
 
-		go func(moduleDir string) {
-			defer group.Done()
-
-			for next := range queue {
-				// Held for reading, so the trials overlap each other and only the keeper excludes
-				// them. Taking it around the invocation rather than inside it is deliberate: what
-				// must not overlap an eviction is the whole go command, which resolves a cached
-				// archive to a path early and opens it much later.
-				b.gate.RLock()
-				finished := b.tryBatch(ctx, moduleDir, next)
-				b.gate.RUnlock()
-
-				for _, result := range finished {
-					results[result.index] = result.result
-					settled(result.result)
-				}
-			}
-		}(moduleDir)
+			return
+		}
+		results[finished.index] = finished.result
+		settled(finished.result)
 	}
 
 	dispatched := make(chan struct{})
@@ -612,35 +633,44 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 		housekeeping.Wait()
 	}()
 
-	for _, batch := range b.batches(pending) {
-		select {
-		case queue <- batch:
-		case <-ctx.Done():
-			close(queue)
-			group.Wait()
-
-			// The sweep is ending without having tried everything it was given, and both halves of
-			// that have to be recorded. The mutants nothing reached must not be left looking like
-			// verdicts, and the caller has to be told the sweep did not finish — a -fail-on
-			// threshold met by a sweep that stopped early was not met, and reporting one would be
-			// the worst kind of green.
-			b.interrupted(mutants, results)
-
-			return results, summaries
-		}
+	// Chunks first, so their builds are under way while the standalone batches run and their
+	// members' runs queue behind them.
+	jobs := make([]job, 0, len(chunks)+len(pending))
+	for _, group := range buildGroups(chunks, b.sharedBatch) {
+		jobs = append(jobs, group)
 	}
-	close(queue)
-	group.Wait()
+	for _, batch := range b.batches(pending) {
+		jobs = append(jobs, batchJob(batch))
+	}
+	b.dispatch(ctx, jobs, record)
 
-	// The same check again, because the window moves rather than closing. The loop above exits the
-	// moment the last batch is handed to a worker, so an interrupt arriving while those final
-	// trials run reaches nothing there. Each one comes back errored on its own — the go command was
-	// killed and reached no verdict — which leaves nothing for abandon to fill in and no fault for
-	// the caller to gate on, so a sweep stopped in its last minute would print a scorecard and exit
-	// zero. That is the worst kind of green: a number that looks like a pass because less of the
-	// work was done.
+	// Checked after the work rather than only while handing it out, because the window moves
+	// rather than closing: an interrupt arriving while the final trials run reaches nothing in the
+	// dispatch. Each of those comes back errored on its own — the go command was killed and reached
+	// no verdict — which would leave nothing for abandon to fill in and no fault for the caller to
+	// gate on, so a sweep stopped in its last minute would print a scorecard and exit zero. That is
+	// the worst kind of green: a number that looks like a pass because less of the work was done.
 	if ctx.Err() != nil {
 		b.interrupted(mutants, results)
+
+		return results, summaries
+	}
+
+	// Only after everything has run, because a confirmation and the chunk it confirms finish in no
+	// particular order. A package whose chunk disagreed with a standalone trial is tried again the
+	// standalone way; those results replace the chunk's without being announced a second time.
+	if again := b.reconcile(chunks, confirmed.results, results); len(again) > 0 {
+		var redone []job
+		for _, batch := range b.batches(again) {
+			redone = append(redone, batchJob(batch))
+		}
+		b.dispatch(ctx, redone, func(finished settledTrial) {
+			results[finished.index] = finished.result
+		})
+
+		if ctx.Err() != nil {
+			b.interrupted(mutants, results)
+		}
 	}
 
 	return results, summaries
@@ -730,12 +760,16 @@ type assignment struct {
 	index  int
 	mutant mutant.Mutant
 	budget time.Duration
+	// confirming marks a chunk member also tried the standalone way, whose verdict confirms the
+	// chunk's rather than standing as the result.
+	confirming bool
 }
 
 // settledTrial pairs a result with the mutant it belongs to, so a batch can hand back several.
 type settledTrial struct {
-	index  int
-	result mutant.Result
+	index      int
+	result     mutant.Result
+	confirming bool
 }
 
 // batches groups the pending trials so that each group can share one invocation of the tester.
@@ -910,7 +944,7 @@ func describeBaselineFailure(baseline Baseline) string {
 // It happens before any trial so no copy is mutated while a baseline is being taken. A baseline
 // measured against a mutant would be measuring the defect rather than the tests.
 //
-// The packages are dealt into chunks no larger than probeBatch and no larger than an even share
+// The packages are dealt into chunks no larger than sharedBatch and no larger than an even share
 // across the workers, so a module with fewer packages than workers times the batch still keeps
 // every worker busy rather than handing two of them everything.
 func (b *Bench) probeAll(ctx context.Context, packages []string) map[string]Baseline {
@@ -920,7 +954,7 @@ func (b *Bench) probeAll(ctx context.Context, packages []string) map[string]Base
 	}
 
 	share := (len(packages) + len(b.copies) - 1) / max(len(b.copies), 1)
-	size := min(max(b.probeBatch, 1), max(share, 1))
+	size := min(max(b.sharedBatch, 1), max(share, 1))
 
 	var mu sync.Mutex
 	var group sync.WaitGroup
@@ -1069,8 +1103,9 @@ func (b *Bench) tryBatch(ctx context.Context, moduleDir string, batch []assignme
 		}
 		if err != nil {
 			settled = append(settled, settledTrial{
-				index:  next.index,
-				result: mutant.Result{Mutant: next.mutant, Outcome: mutant.Errored, Detail: err.Error()},
+				index:      next.index,
+				confirming: next.confirming,
+				result:     mutant.Result{Mutant: next.mutant, Outcome: mutant.Errored, Detail: err.Error()},
 			})
 
 			continue
@@ -1096,8 +1131,9 @@ func (b *Bench) tryBatch(ctx context.Context, moduleDir string, batch []assignme
 
 	for position, next := range applied {
 		settled = append(settled, settledTrial{
-			index:  next.index,
-			result: b.verdict(next.mutant, packages[position], packages, reports),
+			index:      next.index,
+			confirming: next.confirming,
+			result:     b.verdict(next.mutant, packages[position], packages, reports),
 		})
 	}
 
