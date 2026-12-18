@@ -74,6 +74,32 @@ func TestReachabilityIsTransitive(t *testing.T) {
 	}
 }
 
+// TestReachesNamesTheWholeTestBinaryAndNothingElse covers the closure a verdict is fingerprinted
+// over. It exists because a package missing from it is a change that would not invalidate a cached
+// verdict — a stale kill — and one wrongly included only costs a re-run.
+func TestReachesNamesTheWholeTestBinaryAndNothingElse(t *testing.T) {
+	graph := loaded(t, map[string]string{
+		"alpha/alpha.go":      "package alpha\n\nimport _ \"example/beta\"\n",
+		"alpha/alpha_test.go": "package alpha\n\nimport _ \"example/delta\"\n",
+		"beta/beta.go":        "package beta\n\nimport _ \"example/gamma\"\n",
+		"gamma/gamma.go":      "package gamma\n",
+		"delta/delta.go":      "package delta\n",
+		"omega/omega.go":      "package omega\n",
+	})
+
+	closure, known := graph.Reaches("alpha")
+	if !known {
+		t.Fatal("alpha loaded, so its closure must be known")
+	}
+	if want := []string{"alpha", "beta", "delta", "gamma"}; !slices.Equal(closure, want) {
+		t.Errorf("want alpha's test binary to link %v, got %v", want, closure)
+	}
+
+	if closure, known := graph.Reaches("nowhere"); known || len(closure) != 0 {
+		t.Errorf("a package the graph never saw must be unknown with no closure, got %v, %v", closure, known)
+	}
+}
+
 func TestAnImportMadeOnlyByATestFileStillCounts(t *testing.T) {
 	graph := loaded(t, map[string]string{
 		"alpha/alpha.go":      "package alpha\n",

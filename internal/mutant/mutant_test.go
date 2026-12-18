@@ -136,6 +136,19 @@ func TestAPackageThatCouldNotBeMeasuredScoresNothing(t *testing.T) {
 	}
 }
 
+// TestAnAcceptedDefectIsNeitherCaughtNorScored covers the accepted outcome's place in the figures.
+// It exists because an accepted defect was never tried: counting it as caught would credit the
+// tests with a kill nobody saw, and counting it as scored would drag the score down for a decision
+// somebody wrote down on purpose.
+func TestAnAcceptedDefectIsNeitherCaughtNorScored(t *testing.T) {
+	if Accepted.Caught() {
+		t.Error("an accepted defect was never tried, so no test caught it")
+	}
+	if Accepted.Scored() {
+		t.Error("an accepted defect must not be in the score's denominator")
+	}
+}
+
 func TestEveryOutcomeIsInTheListTheReportRangesOver(t *testing.T) {
 	listed := map[Outcome]bool{}
 	for _, outcome := range AllOutcomes {
@@ -148,7 +161,7 @@ func TestEveryOutcomeIsInTheListTheReportRangesOver(t *testing.T) {
 	// The help and the scorecard both range over this list rather than restating the outcomes.
 	// An outcome missing from it is one the help is never checked for and the report never counts,
 	// which is a verdict that disappears rather than one that looks wrong.
-	for _, outcome := range []Outcome{Killed, Survived, TimedOut, Invalid, Untested, Unreached, Unmeasured, Errored} {
+	for _, outcome := range []Outcome{Killed, Survived, TimedOut, Invalid, Untested, Unreached, Unmeasured, Errored, Accepted} {
 		if !listed[outcome] {
 			t.Errorf("the %q outcome is not in AllOutcomes", outcome)
 		}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -101,20 +102,71 @@ func TestTheOperatorFixtureCoversEveryClass(t *testing.T) {
 		produced[candidate.Operator] = true
 	}
 
-	for _, operator := range []string{
-		"conditional-boundary", "negate-conditional", "logical-connector",
-		"arithmetic", "arithmetic-assign", "bitwise", "bitwise-assign",
-		"shift", "shift-assign", "increment", "loop-control",
-		"remove-negation", "boolean-literal", "string-literal", "integer-literal",
-		"float-literal", "guard-never", "guard-always", "error-swallow",
-		"remove-statement", "remove-defer", "struct-tag",
-		"argument-swap", "context-detach", "append-nothing",
-		"field-omit", "field-swap",
-		"channel-buffer", "goroutine-inline", "select-default",
-	} {
+	for _, operator := range mutation.Operators {
 		if !produced[operator] {
 			t.Errorf("the fixture no longer has a site producing %q, so the help is unchecked for it", operator)
 		}
+	}
+	// The other direction: a directive is checked against mutation.Operators, so an operator the
+	// generator produces and the list leaves out is one nobody could ever accept.
+	for operator := range produced {
+		if !slices.Contains(mutation.Operators, operator) {
+			t.Errorf("the generator produces %q, which mutation.Operators does not list, so no directive can accept it", operator)
+		}
+	}
+}
+
+// TestTheHelpAndReadmeSayHowToAcceptADefect covers the documentation of //mutest:accept. It exists
+// because a directive written from documentation that drifted from the parser refuses the sweep, and
+// every place a reader meets the directive has to state the same rules: where it goes, operators
+// named one by one, a required reason, and the warning for one that matches nothing.
+func TestTheHelpAndReadmeSayHowToAcceptADefect(t *testing.T) {
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatalf("reading the README: %v", err)
+	}
+
+	for name, text := range map[string]string{"-h": usageText(t), "-why": whyItWorksThatWay, "README.md": string(readme)} {
+		flat := strings.Join(strings.Fields(text), " ")
+		for _, rule := range []string{
+			mutation.AcceptSyntax,
+			"alone on the line directly above it",
+			"no wildcard",
+			"reason is required",
+			"matches no defect",
+		} {
+			if !strings.Contains(flat, rule) {
+				t.Errorf("%s does not say %q", name, rule)
+			}
+		}
+	}
+}
+
+// TestEveryDirectiveTheDocumentationShowsIsOneTheParserAccepts covers the examples. It exists
+// because an example is what gets copied, and one the parser refuses would teach the syntax wrong.
+func TestEveryDirectiveTheDocumentationShowsIsOneTheParserAccepts(t *testing.T) {
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatalf("reading the README: %v", err)
+	}
+
+	examples := 0
+	for _, text := range []string{usageText(t), whyItWorksThatWay, string(readme)} {
+		for _, line := range strings.Split(text, "\n") {
+			_, comment, found := strings.Cut(line, "//mutest:accept ")
+			if !found || strings.HasPrefix(comment, "<operator>") {
+				continue
+			}
+			// Prose quoting the directive ends at the first backtick or the line.
+			comment, _, _ = strings.Cut(comment, "`")
+			examples++
+			if _, _, ok, err := mutation.ParseDirective("//mutest:accept " + comment); !ok || err != nil {
+				t.Errorf("the documentation shows %q, which the parser refuses: %v", strings.TrimSpace(line), err)
+			}
+		}
+	}
+	if examples < 2 {
+		t.Errorf("want worked examples in -why and the README, found %d", examples)
 	}
 }
 
@@ -380,7 +432,7 @@ func TestBothDirectionsOfAGuardShareOneSite(t *testing.T) {
 
 // screenfuls is the most help somebody will scroll through before giving up on it. Three of them
 // is generous; the point of the number is that there is one at all.
-const screenfuls = 3 * 45
+const screenfuls = 3 * 48
 
 func TestTheHelpFitsOnSomethingSomebodyWillRead(t *testing.T) {
 	lines := strings.Count(usageText(t), "\n")

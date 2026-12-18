@@ -28,9 +28,10 @@ cd /path/to/your/module
 mutest                                  # every package in the module
 mutest -packages internal/billing       # one package
 mutest -files internal/billing/invoice.go  # one file
-mutest -limit 20m                       # stop after twenty minutes and report what finished
+mutest -limit 20m                       # stop after twenty minutes and report what finished; run it again to go on
 mutest -cool -limit 20m                 # a quarter of the cores at lowest priority, for fans that stay off
 mutest -results mutants.json            # keep the full result set
+mutest -list                            # the defects that would be tried, and the ones accepted
 mutest -h                               # flags, outcomes and operators
 mutest -why                             # the reasoning behind the defaults
 ```
@@ -47,6 +48,7 @@ This is mutest run against one of its own packages:
 ```
 killed 165   survived 98   timed out 0   invalid 31
 untested 0   unreached 21   unmeasured 0   errored 0
+accepted 0
 
 reach           92.6%  (263 of 284 sites any test runs)
 mutation score  62.7%  (165 of 263 sites they run, they notice)
@@ -99,6 +101,54 @@ That last one is a hint, not a verdict. Both directions of a branch surviving sa
 observes the decision — which is a fact about the tests, not about the branch. A condition gating
 a log line and an error check whose failure path nothing exercises look identical from there, and
 only one of them is safe to delete.
+
+## Picking up where the last sweep stopped
+
+A sweep keeps every verdict as it lands, and the next sweep of the same module tries only what no
+earlier one decided. Run `mutest -cool -limit 20m` again and it goes on where it stopped; edit one
+package and only the packages whose test binary holds that edit are tried again.
+
+A verdict is reused only while everything that decided it is byte-identical: this mutest build, the
+go command and its settings, `-budget` and `-against`, `go.mod` and `go.sum`, and every file in every
+package of the module the defect's test binary links, `testdata` included. A kept kill that no longer
+held would be a survivor nobody sees, so anything doubtful is tried again: errored and unmeasured
+results are never kept, nor is a package whose unmutated run was not clean.
+
+The verdicts live beside the build cache, one file per module, and every sweep prints the path.
+Delete it to start over.
+
+## Accepting a defect nobody should test
+
+Some survivors no test can kill: an AWS timeout constant, an error branch that cannot be taken, a
+nil check the callers make unreachable. Say so in the source rather than contorting a test around
+one:
+
+```
+//mutest:accept <operator>[,<operator>] <reason>
+```
+
+at the end of the line the defect starts on, or alone on the line directly above it:
+
+```go
+if n > max { //mutest:accept conditional-boundary callers clamp n to max before calling
+	return errTooLarge
+}
+
+//mutest:accept integer-literal,arithmetic the provider's limit, which no test can observe
+const timeout = 30 * time.Second
+```
+
+- The operators are the names `mutest -h` lists, separated by commas, with no wildcard: a blanket
+  acceptance would silently swallow every operator added after it was written. One directive accepts
+  every defect of the operators it names on that line.
+- A reason is required. An acceptance nobody can read the motivation of is one nobody can ever
+  safely remove.
+- A directive that matches no defect on its line is warned about at the start of the sweep: the code
+  under it changed, and it now accepts nothing. A malformed one refuses the sweep, naming the file and
+  line.
+
+Accepted defects are never tried. The report counts them as `accepted`, in neither figure, and
+`-fail-on` does not count them. `mutest -list` shows each one with its reason.
 
 ## What it does to your machine
 
@@ -161,6 +211,12 @@ floor is what still stops them. Give a sweep its own `-cache` if you routinely r
   command will not test it from here, so its mutants come back `unmeasured` with the refusal
   quoted. Name the packages you want with `-packages`, or sweep the inner module separately.
 - **Copy symlinks** into the worker modules.
+- **See every input a test reads.** A kept verdict is reused while the package, its tests and what
+  they link are unchanged. A test that reads a file outside its package, the environment, the
+  network or the clock depends on something that comparison cannot see; delete the verdicts file
+  the sweep prints to try everything again.
+- **Re-check an accepted defect.** It is never tried, so a test written later that would kill it is
+  not noticed. Delete the directive to measure it again.
 
 ## Using it in CI
 
@@ -177,6 +233,11 @@ unless that ceiling is exceeded or the sweep could not run.
 
 Counting survivors alone would mean that deleting a test raises the score, which is the one way
 this measurement can be gamed.
+
+Accepted defects are not counted, which is what makes `-fail-on 0` reachable without contorting a
+test around a defect no test can kill: each `//mutest:accept` is reviewed with the code it sits
+beside, reason and all. A CI runner starts with no kept verdicts unless its cache directory is
+restored between runs, so expect it to try every defect.
 
 ## Requirements
 

@@ -5,6 +5,16 @@
 // been an `||`. A test suite that cannot tell the difference cannot tell that the code is
 // right — it can only tell that the code is the code.
 //
+// Some defects no test should be asked to notice: a branch the callers make unreachable, a
+// timeout constant nothing can observe. The source says so with a directive, at the end of the
+// line the defect starts on or alone on the line directly above it:
+//
+//	//mutest:accept <operator>[,<operator>] <reason>
+//
+// The operators are named one by one, with no wildcard, and the reason is required. Enumerate
+// marks the defects a directive names and returns the directives that name nothing, so an
+// acceptance left behind by a change to the code it sat on is reported rather than kept forever.
+//
 // Only the standard library is imported. The harness measures a module and must not be part
 // of what it measures.
 package mutation
@@ -246,9 +256,39 @@ func compiled(context build.Context, dir, name string) (bool, error) {
 //
 //	mutants, err := mutation.Generate("/path/to/api", "mutation")
 func Generate(root, packageDir string) ([]mutant.Mutant, error) {
-	entries, err := os.ReadDir(filepath.Join(root, packageDir))
+	enumeration, err := Enumerate(root, packageDir)
 	if err != nil {
 		return nil, err
+	}
+
+	return enumeration.Mutants, nil
+}
+
+// Enumeration is what one package's source says about its defects.
+type Enumeration struct {
+	// Mutants are every defect, in Generate's order. Those a directive accepts carry its reason
+	// in Accepted and are still listed, so a report can count them.
+	Mutants []mutant.Mutant
+	// Unmatched are the directives, trimmed to their operators, that accept no defect: the code
+	// under them changed and they are left accepting nothing.
+	Unmatched []Directive
+}
+
+// Enumerate is Generate reading the `//mutest:accept` directives as well.
+//
+// A malformed directive is an error naming its file and line and quoting AcceptSyntax, so a
+// sweep refuses to start rather than run with an acceptance that silently accepts nothing.
+//
+// Example:
+//
+//	enumeration, err := mutation.Enumerate("/path/to/api", "store")
+//	for _, stale := range enumeration.Unmatched { fmt.Println(stale, "matches no defect") }
+func Enumerate(root, packageDir string) (Enumeration, error) {
+	enumeration := Enumeration{Mutants: []mutant.Mutant{}, Unmatched: []Directive{}}
+
+	entries, err := os.ReadDir(filepath.Join(root, packageDir))
+	if err != nil {
+		return enumeration, err
 	}
 
 	context := buildContext()
@@ -265,7 +305,7 @@ func Generate(root, packageDir string) ([]mutant.Mutant, error) {
 		// reported as a defect nothing noticed.
 		builds, err := compiled(context, directory, entry.Name())
 		if err != nil {
-			return nil, err
+			return enumeration, err
 		}
 		if !builds {
 			continue
@@ -275,30 +315,37 @@ func Generate(root, packageDir string) ([]mutant.Mutant, error) {
 	}
 	sort.Strings(names)
 
-	var mutants []mutant.Mutant
 	for _, name := range names {
 		path := filepath.Join(root, packageDir, name)
 
 		source, err := os.ReadFile(path) //nolint:gosec // a package directory the caller named
 		if err != nil {
-			return nil, err
+			return enumeration, err
 		}
 
 		fileSet := token.NewFileSet()
 		parsed, err := parser.ParseFile(fileSet, path, source, parser.SkipObjectResolution)
 		if err != nil {
-			return nil, fmt.Errorf("parsing %s: %w", path, err)
+			return enumeration, fmt.Errorf("parsing %s: %w", path, err)
 		}
 
 		relative, err := filepath.Rel(root, path)
 		if err != nil {
-			return nil, err
+			return enumeration, err
+		}
+		relative = filepath.ToSlash(relative)
+
+		directives, err := directivesIn(source, relative)
+		if err != nil {
+			return enumeration, err
 		}
 
-		mutants = append(mutants, mutateFile(fileSet, parsed, source, packageDir, filepath.ToSlash(relative))...)
+		found := mutateFile(fileSet, parsed, source, packageDir, relative)
+		enumeration.Unmatched = append(enumeration.Unmatched, accept(found, directives)...)
+		enumeration.Mutants = append(enumeration.Mutants, found...)
 	}
 
-	return mutants, nil
+	return enumeration, nil
 }
 
 // mutateFile walks one file's syntax tree and emits a mutant per mutable site.

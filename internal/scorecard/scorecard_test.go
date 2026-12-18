@@ -82,6 +82,31 @@ func TestAnUnreachedSiteIsNoPartOfTheMutationScore(t *testing.T) {
 	}
 }
 
+// TestAnAcceptedDefectIsCountedAndScoredNowhere covers the accepted outcome in the report. It
+// exists because an accepted defect was never tried: in the score it would be a survivor somebody
+// already decided about, in reach a line no test was asked to run, and missing from the counts a
+// decision nobody can see was taken.
+func TestAnAcceptedDefectIsCountedAndScoredNowhere(t *testing.T) {
+	card := Tabulate([]mutant.Result{
+		result("a", "shift", mutant.Killed),
+		result("a", "shift", mutant.Accepted),
+		result("a", "shift", mutant.Accepted),
+	}, nil)
+
+	if card.Accepted != 2 {
+		t.Errorf("want 2 accepted counted, got %d", card.Accepted)
+	}
+	if card.Overall.Scored != 1 || card.Reach.Reached != 1 || card.Reach.Unreached != 0 {
+		t.Errorf("accepted defects must be in neither figure, got score %+v and reach %+v", card.Overall, card.Reach)
+	}
+	if len(card.Survivors) != 0 || len(card.UnreachedFunctions) != 0 {
+		t.Errorf("accepted defects must not be listed as findings, got %v and %v", card.Survivors, card.UnreachedFunctions)
+	}
+	if !strings.Contains(rendered(t, card), "accepted 2") {
+		t.Errorf("the report must say how many defects were accepted:\n%s", rendered(t, card))
+	}
+}
+
 func TestReachIsWhatTheMutationScoreCannotSay(t *testing.T) {
 	card := Tabulate([]mutant.Result{
 		result("a", "guard-never", mutant.Killed),

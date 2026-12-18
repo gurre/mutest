@@ -90,7 +90,7 @@ func TestEveryResultIsCountedExactlyOnceUnderItsOwnOutcome(t *testing.T) {
 		counters := map[mutant.Outcome]int{
 			mutant.Killed: card.Killed, mutant.Survived: card.Survived, mutant.TimedOut: card.TimedOut,
 			mutant.Invalid: card.Invalid, mutant.Untested: card.Untested, mutant.Unreached: card.Unreached,
-			mutant.Unmeasured: card.Unmeasured, mutant.Errored: card.Errored,
+			mutant.Unmeasured: card.Unmeasured, mutant.Errored: card.Errored, mutant.Accepted: card.Accepted,
 		}
 		sum := 0
 		for outcome, got := range counters {

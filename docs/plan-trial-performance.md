@@ -45,6 +45,8 @@ Rejected, with the trade-off:
 - Replaying compile/link commands without the go command: reimplements the build graph, the same
   mistake `dependency` already made once and documented.
 - A verdict cache across sweeps: any test edit invalidates it, and a stale kill is a hidden survivor.
+  Later built as a ledger keyed by a fingerprint of each package's whole test binary, which answers
+  the staleness; see `plan-incremental-sweeps.md`.
 - `-gcflags=-N -l` on the mutated package: cheaper compiles, but tests that count allocations or
   time would fail for a reason that is not the mutant, which is a false kill.
 

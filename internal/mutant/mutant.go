@@ -42,6 +42,11 @@ const (
 	Unmeasured Outcome = "unmeasured"
 	// Errored means the harness itself could not run the trial.
 	Errored Outcome = "errored"
+	// Accepted means a `//mutest:accept` directive in the source says no test should be asked to
+	// notice this defect, and why. It is never tried and counts in neither figure nor in -fail-on:
+	// an unreachable branch or a constant nothing can observe is a decision somebody made and wrote
+	// down, and reporting it as a survivor on every sweep buries the survivors nobody has decided.
+	Accepted Outcome = "accepted"
 )
 
 // AllOutcomes is every outcome a sweep can produce, in the order the report counts them.
@@ -53,7 +58,7 @@ const (
 // Example:
 //
 //	for _, outcome := range mutant.AllOutcomes { ... }
-var AllOutcomes = []Outcome{Killed, Survived, TimedOut, Invalid, Untested, Unreached, Unmeasured, Errored}
+var AllOutcomes = []Outcome{Killed, Survived, TimedOut, Invalid, Untested, Unreached, Unmeasured, Errored, Accepted}
 
 // Caught reports whether an outcome counts towards the mutation score.
 //
@@ -119,6 +124,9 @@ type Mutant struct {
 	// Line is the whole source line the edit sits on, captured before the edit, so a report
 	// reads without opening the file.
 	Line string `json:"line"`
+	// Accepted is the reason a `//mutest:accept` directive gave for leaving this defect untried,
+	// empty when no directive names it.
+	Accepted string `json:"accepted,omitempty"`
 }
 
 // Apply returns source with the mutant's edit made.

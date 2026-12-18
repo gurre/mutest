@@ -292,6 +292,12 @@ Outcomes, as the report counts them:
   unmeasured  nothing could be asked here: the tests were already failing, the package does
               not build, or the go command would not run them. The report says which
   errored     the harness could not run the trial
+  accepted    the source says no test should be asked to notice this, at the end of the line
+              the defect starts on or alone on the line directly above it:
+                //mutest:accept <operator>[,<operator>] <reason>
+              operators are named one by one with no wildcard, and a reason is required; a
+              directive that matches no defect is warned about. Never tried, and counted in
+              neither figure nor in -fail-on
 
 Two of those are findings, and they need different work. A survivor sits in code the tests run and
 do not check: it needs a better assertion. An unreached site sits in code the tests never run: it
@@ -340,12 +346,16 @@ Operators, one per mistake somebody actually makes:
 
 -fail-on counts survivors and unreached sites together, because both are defects nothing would
 notice and only their remedies differ. Counting survivors alone would mean that deleting a test
-raises the score, which is the one way this measurement can be gamed.
+raises the score, which is the one way this measurement can be gamed. Accepted defects are not
+counted: each one is a decision somebody wrote down beside the code.
 
 The exit status is zero unless -fail-on is exceeded or the sweep could not run.
 
+Verdicts are kept between sweeps, so a sweep tries only the defects in packages whose test binary
+changed and the ones an interrupted sweep never reached.
+
 -why explains the rest: what a sweep costs the machine and the disk, why several defects
-share one invocation, and the two operators that are narrower than they look.
+share one invocation, when a kept verdict is reused, and the operators narrower than they look.
 `
 
 // whyItWorksThatWay is the reasoning behind the defaults, printed by -why rather than by -h.
@@ -477,6 +487,33 @@ value and drops the rendezvous, running a goroutine inline keeps the work and dr
 taking a default off a select keeps the cases and drops the not-waiting. A suite that notices none of
 those is a suite that would not notice the ordering going wrong.
 
+A sweep picks up where the last one stopped. Every verdict is kept as it lands, under a
+fingerprint of everything that decided it: this mutest build, the go command and its settings,
+-budget and -against, go.mod and go.sum, and every file in every package of the module the defect's
+test binary links, testdata included. A later sweep reuses a verdict only while that fingerprint is
+unchanged, so an edit re-tries exactly the packages whose test binary it is in, and a sweep cut short
+by -limit or an interrupt goes on with the defects it never reached. A kept kill that no longer
+held would be a survivor nobody sees, so anything doubtful is tried again: errored and unmeasured
+results are never kept, nor is a package whose baseline was not clean. What the fingerprint cannot
+see is a test that reads a file outside its package, the environment, the network or the clock; a
+verdict that depends on one is reused as it was. The verdicts live beside the build cache, one file
+per module, and every sweep prints the path: delete it to start over.
+
+A defect no test should be asked to notice is accepted in the source, beside the code it is about:
+
+  //mutest:accept <operator>[,<operator>] <reason>
+
+at the end of the line the defect starts on, or alone on the line directly above it. It moves with
+the code and is reviewed with it, which a list kept anywhere else would not be. The reason is
+required because an acceptance nobody can read the motivation of is one nobody can ever safely
+remove. The operators are named one by one, with no wildcard, because a blanket acceptance would
+silently swallow every operator added after it was written; one directive accepts every defect of
+the operators it names on that line. Accepted defects are not tried at all — that is most of what
+accepting one saves — so a test written later that would kill one is not noticed; delete the
+directive to measure it again. A directive that matches no defect on its line is said at the start of
+the sweep, because the code under it changed and it now accepts nothing, or will accept whatever
+the line becomes next. A malformed one refuses the sweep, naming the file and line.
+
 Examples, run from the root of the module being measured:
 
   # One package, a few minutes. The usual way to check tests just written.
@@ -501,9 +538,16 @@ Examples, run from the root of the module being measured:
   # One defect per invocation. Slower, and what a disagreement is diagnosed against.
   mutest -packages internal/billing -batch 1
 
+  # Twenty minutes at a time, lowest priority; run it again and it goes on where it stopped.
+  mutest -cool -limit 20m
+
+  # In the source: a boundary the callers make unreachable, accepted with its reason.
+  if n > max { //mutest:accept conditional-boundary callers clamp n to max before calling
+
 Each survivor is a sentence of the form "the code could do this instead and nothing would say
 so". Some of them no test can kill: an AWS timeout constant, an error branch that cannot be
-taken, a nil check the callers make unreachable. Say so rather than contorting a test around one.
+taken, a nil check the callers make unreachable. Say so in the source with
+//mutest:accept <operator> <reason> rather than contorting a test around one.
 
 `
 
@@ -581,6 +625,11 @@ func run() error {
 
 	if options.list {
 		for _, candidate := range mutants {
+			if candidate.Accepted != "" {
+				fmt.Printf("%s accepted: %s\n", candidate, candidate.Accepted)
+
+				continue
+			}
 			fmt.Println(candidate)
 		}
 
@@ -640,23 +689,12 @@ func run() error {
 	}
 	defer cache.Close()
 
-	fmt.Fprintf(errOut, "preparing %d module copies under %s\n", options.jobs, sweep.Dir())
-
-	bench, err := trial.NewBench(ctx, trial.Options{
-		Source:           module,
-		Scratch:          sweep.Dir(),
-		Environment:      cache.Environment(),
-		Keeper:           cache,
-		Width:            options.jobs,
-		Batch:            options.batch,
-		Budget:           options.budget,
-		PackageUnderTest: options.against,
-		Announce:         announce,
-	})
+	book, prints, err := openLedger(module, targets, &options, cache.Environment())
 	if err != nil {
 		return err
 	}
-	defer bench.Close()
+	settled := settle(mutants, book, prints)
+	settled.say()
 
 	started := time.Now()
 
@@ -665,22 +703,24 @@ func run() error {
 		return err
 	}
 	defer journal.Close()
+	for _, known := range slices.Concat(settled.accepted, settled.reused) {
+		journal.Record(known)
+	}
 
-	progress := newProgress(started)
-
-	results, packages := bench.Run(ctx, mutants, func(done, total int, result mutant.Result) {
-		journal.Record(result)
-		progress.report(done, total)
-	})
+	fresh, err := tryPending(ctx, module, &options, cache, settled, journal, started, sweep.Dir())
+	if err != nil {
+		return err
+	}
 
 	// Before the report, because there is no report to print: every package refused means the go
 	// command never ran a test, and a scorecard of zeros would say the suite notices nothing when
-	// what happened is that nothing was asked.
-	if failure := unmeasurable(packages); failure != "" {
+	// what happened is that nothing was asked. Verdicts reused from an earlier sweep are a report.
+	if failure := unmeasurable(fresh.packages); failure != "" && len(settled.pending) > 0 && len(settled.reused) == 0 {
 		return fmt.Errorf("the go command could not run the tests of any package:\n%s", indented(failure))
 	}
 
-	card := scorecard.Tabulate(results, suites(packages))
+	results, measured := settled.merge(fresh.results, suites(fresh.packages))
+	card := scorecard.Tabulate(results, measured)
 	if _, err := card.WriteTo(os.Stdout); err != nil {
 		return err
 	}
@@ -696,7 +736,7 @@ func run() error {
 	// everything it finished, and throwing that away because the ending was untidy would waste the
 	// half hour it took. The gate is not consulted — a threshold met by a sweep that did not try
 	// every defect is not a pass, and reporting one would be the worst kind of green.
-	if err := bench.Fault(); err != nil {
+	if err := fresh.fault; err != nil {
 		if limitReached.Load() {
 			return fmt.Errorf("the -limit of %s was reached and not every defect was tried: %w", options.limit, err)
 		}
@@ -979,15 +1019,21 @@ func targetPackages(module, requested string) ([]string, error) {
 	return targets, nil
 }
 
+// enumerate lists every defect in the targeted packages, those a `//mutest:accept` directive
+// accepts included, and says which directives accept nothing — at the start of the sweep, where
+// somebody can still act on it, rather than in a report they read an hour later.
 func enumerate(module string, targets []string) ([]mutant.Mutant, error) {
-	var mutants []mutant.Mutant
+	mutants := []mutant.Mutant{}
 
 	for _, target := range targets {
-		found, err := mutation.Generate(module, target)
+		found, err := mutation.Enumerate(module, target)
 		if err != nil {
 			return nil, fmt.Errorf("enumerating %s: %w", target, err)
 		}
-		mutants = append(mutants, found...)
+		mutants = append(mutants, found.Mutants...)
+		for _, stale := range found.Unmatched {
+			fmt.Fprintf(errOut, "%s matches no defect on that line; remove it, or name the operators that are there\n", stale)
+		}
 	}
 
 	return mutants, nil

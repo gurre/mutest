@@ -172,6 +172,8 @@ type Scorecard struct {
 	Unreached  int `json:"unreached"`
 	Unmeasured int `json:"unmeasured"`
 	Errored    int `json:"errored"`
+	// Accepted were left untried by a `//mutest:accept` directive, and are in neither figure.
+	Accepted int `json:"accepted"`
 
 	ByPackage  map[string]Tally `json:"byPackage"`
 	ByOperator map[string]Tally `json:"byOperator"`
@@ -279,6 +281,8 @@ func Tabulate(results []mutant.Result, suites []Suite) Scorecard {
 		case mutant.Errored:
 			card.Errored++
 			errored[erroredBecause(result.Detail)]++
+		case mutant.Accepted:
+			card.Accepted++
 		}
 
 		for _, name := range result.KilledBy {
@@ -291,7 +295,7 @@ func Tabulate(results []mutant.Result, suites []Suite) Scorecard {
 		// function whose every mutant was invalid into the list of functions no test runs — which is
 		// the confusion this split exists to end, reintroduced one level down.
 		switch result.Outcome {
-		case mutant.Unreached, mutant.Unmeasured, mutant.Untested:
+		case mutant.Unreached, mutant.Unmeasured, mutant.Untested, mutant.Accepted:
 		default:
 			reached[functionKey(result.Mutant.Site)]++
 		}
@@ -547,9 +551,9 @@ func add(tallies map[string]Tally, key string, outcome mutant.Outcome) {
 func (s Scorecard) WriteTo(out io.Writer) (int64, error) {
 	counter := &countingWriter{out: out}
 
-	fmt.Fprintf(counter, "\nkilled %d   survived %d   timed out %d   invalid %d\nuntested %d   unreached %d   unmeasured %d   errored %d\n",
+	fmt.Fprintf(counter, "\nkilled %d   survived %d   timed out %d   invalid %d\nuntested %d   unreached %d   unmeasured %d   errored %d\naccepted %d\n",
 		s.Killed, s.Survived, s.TimedOut, s.Invalid,
-		s.Untested, s.Unreached, s.Unmeasured, s.Errored)
+		s.Untested, s.Unreached, s.Unmeasured, s.Errored, s.Accepted)
 
 	fmt.Fprintf(counter, "\nreach          %5.1f%%  (%d of %d sites any test runs)\n",
 		s.Reach.Percent(), s.Reach.Reached, s.Reach.Reached+s.Reach.Unreached)

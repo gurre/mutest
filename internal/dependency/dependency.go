@@ -94,6 +94,31 @@ func (g Graph) Independent(a, b string) bool {
 	return !fromA[b] && !fromB[a]
 }
 
+// Reaches names every package of the module a package's test binary links, itself included,
+// sorted. It reports false for a package the graph knows nothing about — one that did not load —
+// so a caller cannot mistake an unknown closure for an empty one.
+//
+// It is what a verdict depends on: a defect's trial runs that binary, so a change anywhere in it
+// can change the verdict, and a change anywhere else cannot.
+//
+// Example:
+//
+//	closure, known := graph.Reaches("internal/billing")
+func (g Graph) Reaches(packageDir string) ([]string, bool) {
+	reached, known := g.reaches[packageDir]
+	if !known {
+		return []string{}, false
+	}
+
+	names := make([]string, 0, len(reached))
+	for name := range reached {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	return names, true
+}
+
 // Packages names every package the graph knows about, sorted, so a caller can report on what it
 // covers.
 //
