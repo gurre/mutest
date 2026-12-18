@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -70,6 +71,9 @@ type chunkWork struct {
 	binary  string
 	// remaining counts the members still to run, so the binary is removed after the last.
 	remaining atomic.Int64
+	// fellBack records that the chunk did not build or failed its check, so its members were tried
+	// standalone instead.
+	fellBack atomic.Bool
 }
 
 // job is one unit of work a worker takes from the queue.
@@ -159,7 +163,7 @@ func (b *Bench) layChunks(pending []assignment, guards map[string]guardFacts) ([
 			}
 			work := &chunkWork{
 				packageDir: name,
-				binaryName: path.Base(path.Join(modulePath, name)) + ".test",
+				binaryName: testBinaryName(path.Join(modulePath, name)),
 				files:      laid.Files,
 				tests:      guards[name].tests,
 				skipped:    guards[name].skipped,
@@ -204,33 +208,12 @@ func packageSources(root, packageDir string) (map[string][]byte, error) {
 }
 
 // dispatch runs jobs across the module copies until every job, including those the jobs themselves
-// queue, has finished. It returns early only in the sense that, once ctx is done, jobs still queued
-// are taken and dropped rather than run.
+// queue, has finished. Once ctx is done, jobs still queued are taken and dropped rather than run.
 func (b *Bench) dispatch(ctx context.Context, initial []job, record func(settledTrial)) {
-	// Every job a job can queue is accounted for up front, so a send never blocks a worker: a
-	// chunk queues one job per member, either a run or a standalone trial.
-	capacity := len(initial)
+	queue := newJobQueue()
 	for _, next := range initial {
-		if typed, ok := next.(buildJob); ok {
-			for _, work := range typed {
-				capacity += len(work.members)
-			}
-		}
+		queue.push(next)
 	}
-
-	queue := make(chan job, capacity)
-	var outstanding sync.WaitGroup
-	enqueue := func(next job) {
-		outstanding.Add(1)
-		queue <- next
-	}
-	for _, next := range initial {
-		enqueue(next)
-	}
-	go func() {
-		outstanding.Wait()
-		close(queue)
-	}()
 
 	var group sync.WaitGroup
 	for _, moduleDir := range b.copies {
@@ -239,7 +222,11 @@ func (b *Bench) dispatch(ctx context.Context, initial []job, record func(settled
 		go func(moduleDir string) {
 			defer group.Done()
 
-			for next := range queue {
+			for {
+				next, ok := queue.pop()
+				if !ok {
+					return
+				}
 				if ctx.Err() == nil {
 					// Held for reading, so the trials overlap each other and only the keeper
 					// excludes them. Taking it around the whole job is deliberate: what must not
@@ -252,17 +239,93 @@ func (b *Bench) dispatch(ctx context.Context, initial []job, record func(settled
 							record(finished)
 						}
 					case buildJob:
-						b.buildChunks(ctx, moduleDir, typed, enqueue)
+						b.buildChunks(ctx, moduleDir, typed, queue.push)
 					case memberJob:
 						record(b.runMember(ctx, moduleDir, typed.chunk, typed.position))
 					}
 					b.gate.RUnlock()
 				}
-				outstanding.Done()
+				queue.done()
 			}
 		}(moduleDir)
 	}
 	group.Wait()
+}
+
+// jobQueue hands out member runs before anything else waiting, and ends when nothing is queued or
+// running.
+//
+// The order is about disk rather than time. A built chunk's binary is tens of megabytes and is
+// removed after its last member runs; queued behind every standalone trial, every package's binary
+// would exist at once, which on a large module is gigabytes of scratch. Running members first keeps
+// the binaries on disk to about the number of workers.
+type jobQueue struct {
+	mu    sync.Mutex
+	ready *sync.Cond
+	// members are the runs of built chunks, others everything else, each first in first out.
+	members []job
+	others  []job
+	// outstanding counts jobs pushed and not yet done, running ones included: a running job can
+	// still push more, so the queue is only finished when this reaches zero.
+	outstanding int
+}
+
+func newJobQueue() *jobQueue {
+	queue := &jobQueue{}
+	queue.ready = sync.NewCond(&queue.mu)
+
+	return queue
+}
+
+// push queues a job. It is called by the dispatcher and by running jobs, never after the job that
+// would push has been marked done, so outstanding cannot have reached zero underneath it.
+func (q *jobQueue) push(next job) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	q.outstanding++
+	if _, member := next.(memberJob); member {
+		q.members = append(q.members, next)
+	} else {
+		q.others = append(q.others, next)
+	}
+	q.ready.Signal()
+}
+
+// pop waits for a job, and reports false once there is nothing queued and nothing running.
+func (q *jobQueue) pop() (job, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	for len(q.members) == 0 && len(q.others) == 0 {
+		if q.outstanding == 0 {
+			return nil, false
+		}
+		q.ready.Wait()
+	}
+
+	if len(q.members) > 0 {
+		next := q.members[0]
+		q.members = q.members[1:]
+
+		return next, true
+	}
+	next := q.others[0]
+	q.others = q.others[1:]
+
+	return next, true
+}
+
+// done marks a popped job finished, and wakes every waiting worker once nothing is left, so each
+// can see that and return.
+func (q *jobQueue) done() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	q.outstanding--
+	if q.outstanding == 0 {
+		q.ready.Broadcast()
+	}
 }
 
 // buildSequence names each build's output directory uniquely within a process.
@@ -415,6 +478,8 @@ func buildGroups(chunks []*chunkWork, size int) []buildJob {
 // chunkFailed sends a chunk's members to the standalone path and says why, once per chunk. Nothing
 // is said when the sweep is ending, since the reason is then the interruption.
 func (b *Bench) chunkFailed(ctx context.Context, work *chunkWork, enqueue func(job), reason string) {
+	work.fellBack.Store(true)
+
 	if ctx.Err() != nil {
 		return
 	}
@@ -444,23 +509,39 @@ func (b *Bench) runMember(ctx context.Context, moduleDir string, work *chunkWork
 
 // reconcile compares each confirmed chunk member with its standalone trial. A disagreement means a
 // chunk of that package stood for something other than its defects, so the standalone verdict is
-// kept and every other chunk verdict of the package is returned to be tried again on its own.
-func (b *Bench) reconcile(chunks []*chunkWork, confirmations map[int]mutant.Result, results []mutant.Result) []assignment {
+// kept, and every other chunk verdict of the package is returned to be tried again on its own. It
+// also returns the indices whose result it replaced, so the caller can say so.
+//
+// A chunk that fell back is left out: its members were all tried standalone already, and comparing
+// one of them with a second standalone trial of itself would read a flaky test as a broken chunk.
+func (b *Bench) reconcile(chunks []*chunkWork, confirmations map[int]mutant.Result, results []mutant.Result) ([]assignment, []int) {
+	fellBack := map[int]bool{}
+	for _, work := range chunks {
+		if work.fellBack.Load() {
+			for _, member := range work.members {
+				fellBack[member.index] = true
+			}
+		}
+	}
+
 	distrusted := map[string]bool{}
-	for index, standalone := range confirmations {
-		if results[index].Outcome == standalone.Outcome {
+	var corrected []int
+	for _, index := range slices.Sorted(maps.Keys(confirmations)) {
+		standalone := confirmations[index]
+		if fellBack[index] || results[index].Outcome == standalone.Outcome {
 			continue
 		}
 
 		fmt.Fprintf(b.notes, "  %s was %s in a shared build and %s on its own; every shared verdict in %s is tried again on its own, and this is a bug worth reporting\n",
 			standalone.Mutant, results[index].Outcome, standalone.Outcome, standalone.Mutant.Site.Package)
 		results[index] = standalone
+		corrected = append(corrected, index)
 		distrusted[standalone.Mutant.Site.Package] = true
 	}
 
 	var again []assignment
 	for _, work := range chunks {
-		if !distrusted[work.packageDir] {
+		if !distrusted[work.packageDir] || work.fellBack.Load() {
 			continue
 		}
 		for _, member := range work.members {
@@ -470,7 +551,7 @@ func (b *Bench) reconcile(chunks []*chunkWork, confirmations map[int]mutant.Resu
 		}
 	}
 
-	return again
+	return again, corrected
 }
 
 // BuildChunk compiles several packages' test binaries with one `go test -c`, into outputDir.
@@ -528,10 +609,13 @@ func (t Toolchain) RunChunk(ctx context.Context, moduleDir, packageDir, binary s
 		importPath = modulePath + "/" + packageDir
 	}
 
-	// The flags go test passes a test binary under -json, and nothing else: a run that differs from
-	// the standalone trial in anything but the mutant in force is measuring something else.
-	command := exec.CommandContext(ctx, t.TestToJSON, "-t", "-p", importPath, binary, //nolint:gosec // the toolchain's own tool and a binary this sweep built
-		"-test.v=test2json", "-test.paniconexit0", "-test.count=1", "-test.timeout="+budget.String())
+	// The flags go test passes a test binary under -json, and the test flags it would forward from
+	// GOFLAGS: a run that differs from the standalone trial in anything but the mutant in force is
+	// measuring something else.
+	arguments := []string{"-t", "-p", importPath, binary,
+		"-test.v=test2json", "-test.paniconexit0", "-test.count=1", "-test.timeout=" + budget.String()}
+	arguments = append(arguments, testFlagsFromGOFLAGS(os.Getenv("GOFLAGS"))...)
+	command := exec.CommandContext(ctx, t.TestToJSON, arguments...) //nolint:gosec // the toolchain's own tool and a binary this sweep built
 	command.Dir = filepath.Join(moduleDir, filepath.FromSlash(packageDir))
 	command.Env = append(t.environment(), schema.Variable+"="+schema.Selecting(packageDir, member))
 
@@ -571,8 +655,10 @@ func (t Toolchain) RunChunk(ctx context.Context, moduleDir, packageDir, binary s
 
 // resolveTestToJSON finds the toolchain's test2json and copies it into the scratch directory, so
 // the build cache it may live in can be trimmed during the sweep without taking it away.
-func resolveTestToJSON(scratch string, environment []string) (string, error) {
+func resolveTestToJSON(moduleDir, scratch string, environment []string) (string, error) {
 	command := exec.Command("go", "tool", "-n", "test2json")
+	// In the module, so a toolchain line in its go.mod picks the same go command as its trials.
+	command.Dir = moduleDir
 	command.Env = environment
 
 	var out, problems bytes.Buffer
@@ -621,7 +707,7 @@ func (b *Bench) prepareChunks(scratch string, toolchain *Toolchain) error {
 		return nil
 	}
 
-	tool, err := resolveTestToJSON(directory, toolchain.environment())
+	tool, err := resolveTestToJSON(b.source, directory, toolchain.environment())
 	if err != nil {
 		fmt.Fprintf(b.notes, "could not find the toolchain's test2json, so every mutant gets a build of its own: %v\n", err)
 		b.chunkRunner = nil
@@ -657,6 +743,74 @@ func reachesOutside(sources map[string][]byte) string {
 			if bytes.Contains(sources[name], []byte(sign.text)) {
 				return sign.says
 			}
+		}
+	}
+
+	return ""
+}
+
+// testBinaryName is what `go test -c -o dir/` calls a package's test binary: the last element of
+// its import path, or the one before it when the last is a major version, as in example.com/m/v2.
+// The same rule as the go command's own, which a chunk has to match to find what it built and to
+// keep two packages the go command would name alike out of one build.
+func testBinaryName(importPath string) string {
+	_, last := path.Split(importPath)
+	if last != importPath && majorVersion(last) {
+		_, last = path.Split(path.Dir(importPath))
+	}
+
+	return last + ".test"
+}
+
+// majorVersion reports whether a path element is a major version suffix, v2 and upwards.
+func majorVersion(element string) bool {
+	if len(element) < 2 || element[0] != 'v' || element[1] == '0' || (element[1] == '1' && len(element) == 2) {
+		return false
+	}
+	for _, character := range element[1:] {
+		if character < '0' || character > '9' {
+			return false
+		}
+	}
+
+	return true
+}
+
+// forwardedTestFlags are the test flags in GOFLAGS that change which tests run or how, which go
+// test passes to a test binary and a chunk's run therefore has to pass too. Without them a probe
+// and a standalone trial would run under -short while the chunk ran everything.
+var forwardedTestFlags = []string{"short", "run", "skip", "parallel", "cpu", "shuffle", "failfast"}
+
+// testFlagsFromGOFLAGS turns the test flags in a GOFLAGS value into the binary's own spelling.
+func testFlagsFromGOFLAGS(goflags string) []string {
+	var flags []string
+	for _, field := range strings.Fields(goflags) {
+		name, value, valued := strings.Cut(strings.TrimLeft(field, "-"), "=")
+		if !slices.Contains(forwardedTestFlags, name) {
+			continue
+		}
+		flag := "-test." + name
+		if valued {
+			flag += "=" + value
+		}
+		flags = append(flags, flag)
+	}
+
+	return flags
+}
+
+// crossBuild reports why a test binary built here could not be run directly, or "" when it can:
+// a GOOS or GOARCH other than this machine's, or an -exec wrapper, which go test would run it
+// through and a chunk's run does not.
+func crossBuild(goflags string) string {
+	for _, variable := range []struct{ name, host string }{{"GOOS", runtime.GOOS}, {"GOARCH", runtime.GOARCH}} {
+		if value := os.Getenv(variable.name); value != "" && value != variable.host {
+			return variable.name + " is " + value
+		}
+	}
+	for _, field := range strings.Fields(goflags) {
+		if field == "-exec" || strings.HasPrefix(field, "-exec=") {
+			return "GOFLAGS runs tests through -exec"
 		}
 	}
 

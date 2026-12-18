@@ -257,7 +257,7 @@ func drawRunScenario(t *rapid.T) runScenario {
 
 	for _, name := range scenario.packages {
 		source := runSource(name)
-		for index := range rapid.IntRange(0, 4).Draw(t, name+" mutants") {
+		for index := range rapid.IntRange(0, 8).Draw(t, name+" mutants") {
 			label := fmt.Sprintf("%s mutant %d", name, index)
 			// Up to three bytes past the end, so some mutants cannot be applied at all; or, half the
 			// time, the comparison, which is the one site a chunk can carry.
@@ -383,8 +383,14 @@ func TestARunSettlesEveryMutantByTheRulesAndLeavesEveryCopyAsItFoundIt(t *testin
 	outer := t
 
 	rapid.Check(t, func(t *rapid.T) {
-		scenario := drawRunScenario(t)
+		checkRun(t, outer, drawRunScenario(t))
+	})
+}
 
+// checkRun runs one generated sweep and checks everything a Run must get right; see the tests
+// that draw the scenarios for what each covers.
+func checkRun(t *rapid.T, outer *testing.T, scenario runScenario) {
+	{
 		root := outer.TempDir()
 		if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example\n\ngo 1.23\n"), 0o600); err != nil {
 			t.Fatalf("writing go.mod must succeed, got error: %v", err)
@@ -438,19 +444,25 @@ func TestARunSettlesEveryMutantByTheRulesAndLeavesEveryCopyAsItFoundIt(t *testin
 		defer cancel()
 		tester.cancel = cancel
 
+		// The observer may be told about a mutant twice — a shared-build verdict, then the standalone
+		// one that replaced it — but never counts past the total, and the last thing it heard about each
+		// mutant is what the sweep returns.
 		var observed struct {
 			sync.Mutex
 			done  map[int]bool
+			last  map[mutant.Mutant]mutant.Outcome
 			wrong []string
 		}
 		observed.done = map[int]bool{}
-		results, summaries := bench.Run(ctx, scenario.mutants, func(done, total int, _ mutant.Result) {
+		observed.last = map[mutant.Mutant]mutant.Outcome{}
+		results, summaries := bench.Run(ctx, scenario.mutants, func(done, total int, result mutant.Result) {
 			observed.Lock()
 			defer observed.Unlock()
-			if total != len(scenario.mutants) || observed.done[done] {
-				observed.wrong = append(observed.wrong, fmt.Sprintf("observer told %d of %d, twice or against the wrong total", done, total))
+			if total != len(scenario.mutants) || done < 1 || done > total {
+				observed.wrong = append(observed.wrong, fmt.Sprintf("observer told %d of %d", done, total))
 			}
 			observed.done[done] = true
+			observed.last[result.Mutant] = result.Outcome
 		})
 
 		for _, violation := range scripted.violations {
@@ -515,6 +527,13 @@ func TestARunSettlesEveryMutantByTheRulesAndLeavesEveryCopyAsItFoundIt(t *testin
 		if !interrupted && len(observed.done) != len(scenario.mutants) {
 			t.Fatalf("observer heard about %d of %d settled mutants", len(observed.done), len(scenario.mutants))
 		}
+		if !interrupted {
+			for _, result := range results {
+				if heard := observed.last[result.Mutant]; heard != result.Outcome {
+					t.Fatalf("the observer last heard %s for %v, but the sweep returned %s", heard, result.Mutant, result.Outcome)
+				}
+			}
+		}
 		// One standalone invocation per mutant at most, and two with chunks on: a sampled chunk member
 		// is also tried on its own to confirm the chunk, and once more if the chunk then falls back.
 		perMutant := 1
@@ -524,5 +543,54 @@ func TestARunSettlesEveryMutantByTheRulesAndLeavesEveryCopyAsItFoundIt(t *testin
 		if invocations := tester.calls; invocations > perMutant*len(scenario.mutants) {
 			t.Fatalf("%d invocations for %d mutants: more than %d per mutant", invocations, len(scenario.mutants), perMutant)
 		}
+	}
+}
+
+// drawChunkScenario draws a sweep where chunks always form: healthy packages, each with enough
+// mutants on its one comparison to fill a chunk, and chunks that build, fail to build, fail their
+// unmutated check, or report a verdict for every member that differs from the standalone one.
+func drawChunkScenario(t *rapid.T) runScenario {
+	scenario := runScenario{
+		packages:    rapid.SliceOfNDistinct(rapid.SampledFrom(runPackageNames), 1, 3, rapid.ID[string]).Draw(t, "packages"),
+		baselines:   map[string]Baseline{},
+		reports:     map[string]Report{},
+		width:       rapid.IntRange(1, 3).Draw(t, "width"),
+		batch:       rapid.IntRange(1, 4).Draw(t, "batch"),
+		sharedBatch: rapid.IntRange(1, 4).Draw(t, "shared batch"),
+		rejected:    map[mutant.Mutant]bool{},
+		chunked:     true,
+		chunkFault:  map[string]string{},
+		grouping:    nothingLinked,
+	}
+
+	for _, name := range scenario.packages {
+		source := runSource(name)
+		replacements := []string{">=", "<", "<=", "==", "!=", "> 0 &&", "> -1 &&"}
+		for index, replacement := range replacements[:rapid.IntRange(minimumChunk, len(replacements)).Draw(t, name+" mutants")] {
+			scenario.mutants = append(scenario.mutants, mutant.Mutant{
+				Site:        mutant.Site{Package: name, File: name + "/source.go", Line: 4, Column: index + 1, Offset: strings.Index(source, ">"), Length: 1},
+				Operator:    "generated",
+				Replacement: replacement,
+			})
+		}
+		scenario.baselines[name] = Baseline{Report: Report{Passed: true, Tests: []string{"TestF"}}}
+		report := drawReport(t)
+		report.FailedBuild = ""
+		scenario.reports[name] = report
+		scenario.chunkFault[name] = rapid.SampledFrom([]string{"", "build", "guard", "lie"}).Draw(t, name+" chunk fault")
+	}
+
+	return scenario
+}
+
+// TestEveryChunkFailureEndsInTheVerdictsOfStandaloneTrials covers the chunk path's recovery, which
+// the general property reaches too rarely to rely on: a chunk that does not build, one whose
+// unmutated run differs, and one that reports wrong verdicts must all end in exactly the verdicts
+// standalone trials give, with the observer last told those same verdicts.
+func TestEveryChunkFailureEndsInTheVerdictsOfStandaloneTrials(t *testing.T) {
+	outer := t
+
+	rapid.Check(t, func(t *rapid.T) {
+		checkRun(t, outer, drawChunkScenario(t))
 	})
 }

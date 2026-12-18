@@ -69,20 +69,20 @@ it), so `encoding/json` stays and no new dependency is added; `pgregory.net/rapi
 package imports `net/http` and `crypto/tls` so the link is realistic). Stdlib-only, so it is
 hermetic. Two named shapes: **one heavy package** and **sixteen independent packages**.
 
-**Benchmarks**, `internal/trial/sweep_bench_test.go`, skipped under `-short`, fixed `Width` and a
+**Benchmarks**, `internal/trial/sweep_bench_unix_test.go`, skipped under `-short`, fixed `Width` and a
 fixed mutant count so runs compare, private `GOCACHE` warmed outside the timer:
 
 - `BenchmarkSweepOnePackage`, `BenchmarkSweepManyPackages`: a real `NewBench` + `Run`. Metrics
   via `b.ReportMetric`, gathered by a counting decorator around `Toolchain` passed as
   `Options.Tester` and `Options.Prober` (both, or the bench skips probing):
-  `cpu-s/mutant` (user + system time of each go command and everything it waited for, from
-  `ProcessState`), `cache-MB/mutant` and `cache-files/mutant` (growth of the private `GOCACHE`
+  `cpu-s/mutant` (user + system time of this process and every child it waited for, from
+  `getrusage`), `cache-MB/mutant` and `cache-files/mutant` (growth of the private `GOCACHE`
   across the trial phase), `ms/mutant`, `invocations/mutant`, `go-overhead-ms/mutant`
   (invocation wall minus the tests' own `Report.Elapsed`), `test-ms/mutant`, `setup-ms`
   (copies + graph), `probe-ms/package`.
 - `BenchmarkTrialPhases`: one invocation through `Toolchain.execute` with
   `-debug-actiongraph=<file>` as an extra argument; the per-action `TimeStart`/`TimeDone` give
-  `load-ms`, `compile-ms`, `vet-ms`, `link-ms`, `run-ms` and `compiled-packages/mutant` (how many
+  `load-ms`, `compile-cpu-ms`, `vet-cpu-ms`, `link-cpu-ms`, `run-ms` and `compiled-packages/trial` (how many
   packages one defect forces the compiler to redo). The flag is undocumented, so the
   benchmark skips with a reason when the file does not parse instead of reporting zeros.
 
@@ -273,7 +273,7 @@ diffed) before the phase is kept.
 
 - `internal/trial/toolchain.go` (arguments, module path), `bench.go` (`probeAll`, pre-trial
   settling, later the schemata runner), `probe.go` (multi-package probe).
-- New: `internal/trial/fixture_test.go`, `internal/trial/sweep_bench_test.go`,
+- New: `internal/trial/fixture_test.go`, `internal/trial/sweep_bench_unix_test.go`,
   `internal/typecheck/` (Phase 2), the cache helper beside `internal/buildcache` (Phase 3),
   schemata code in `internal/mutation` or a sibling (Phase 4).
 - `main.go` (`whyItWorksThatWay`, wiring), `README.md`, package comments: updated in the same
@@ -301,7 +301,7 @@ diffed) before the phase is kept.
 |--------|-------------------------------|-------------------------------|
 | cpu-s/mutant | 0.348 | 0.263 |
 | trial-cpu-s/mutant | 0.321 | 0.121 |
-| cache-KiB/mutant | 168 | 114 |
+| cache (KiB/mutant) | 168 | 114 |
 | invocations/mutant | 0.58 | 0.08 |
 | go-overhead-ms/mutant | 186 | 91 |
 | probe-ms/package | 430 | 610 |
@@ -315,18 +315,41 @@ binary. Two packages are recompiled per defect. On macOS a freshly linked binary
 Tier shares over this module's 2971 mutants (operators mapped provisionally): inlineCondition
 about 54%, inlineStatement about 12%, functionCopy about a third.
 
-## Results so far (same machine, 6 runs, medians unless stated)
+## Results
 
-| Step | Change | Effect |
-|------|--------|--------|
-| 1a | -vet=off | cpu-s/mutant −22% both shapes; vet-only findings no longer hide survivors |
-| 1b | probes share invocations | cpu-s/mutant −17% on sixteen packages; probe invocations −75% |
-| 1c, 1d | module path once; leaner copies | skipped: below measurement, and a trade-off for suites that call git |
-| 2 | in-process type check | invocations −14%, cpu −4% on one package; neutral on sixteen |
-| 4 (a, d) | shared builds of conditions, across packages | one package: cpu −50%, cache −66%; sixteen packages × 12: cpu −38%, cache −53% |
+Measured on an Apple M4 Pro, Go 1.27.2, with `-benchtime 1x -count 6` and benchstat. Every figure is
+from the generated benchmark module, whose tests take microseconds: compile and link dominate it far
+more than they would a suite that takes seconds, so these are not production estimates. CPU counts
+this process as well as its children, so work moved in-process is not credited as saved.
 
-By hand, this module's internal/mutant (43 mutants) and internal/coverage (148): CPU −35% and −57%,
-identical verdicts to -batch 1, no disagreements. Phase 4 ran before Phase 3, because shared builds
-cut both pains; Phase 3 is re-gated on what remains. The private build cache on the author's machine
-held 28.8 GiB classed as kept: the keep set is whatever exists when probes finish, so earlier sweeps'
-trial output is reclassified as kept and never evicted. That is Phase 3's first target.
+Step by step, each against the step before, on the shape stated:
+
+| Step | Shape | Effect (p=0.002 unless stated) |
+|------|-------|--------------------------------|
+| 1a -vet=off | both, 3 mutants per package | cpu −22%, cache files −19%; a vet-only defect is no longer called invalid |
+| 1b probes share invocations | 16 packages × 3 | cpu −17% (p<0.001), probe invocations −75%; inflated by only 3 mutants per package |
+| 1c, 1d | — | skipped: below measurement, and a trade-off for suites that call git |
+| 2 in-process type check | one package; 16 × 3 | trial invocations −14%, cpu −4%; neutral on 16 × 3 |
+| 4 shared builds | 16 × 12 | cpu −38%, cache −53%, trial invocations −57% |
+
+End to end on the final shapes, final code against the same code with vet on, no type check and no
+shared builds (probe sharing stayed on in both):
+
+| Shape | cpu-s/mutant | cache KiB/mutant | cache files/mutant | trial invocations/mutant |
+|-------|-------------|------------------|--------------------|--------------------------|
+| one package, 24 mutants | 0.357 → 0.119 (−67%) | 182 → 73 (−60%) | 6.3 → 2.1 | 0.58 → 0.17 |
+| 16 packages × 12 | 0.115 → 0.070 (−40%) | 116 → 63 (−46%) | 7.9 → 3.5 | 0.073 → 0.031 |
+
+By hand on this module, shared builds against -batch 1 with a warm private cache and alternating
+order: internal/mutant (43 mutants) CPU −35%, internal/coverage (148) −57%, verdicts identical, no
+fallbacks or disagreements.
+
+Phase 4 ran before Phase 3 because shared builds cut both pains. Phase 3's helper is deferred: the
+larger disk problem was the keep set, which classed everything present after the probes as
+dependency graph, so earlier sweeps' trial output was never evicted (28.8 GiB against a 10 GiB
+budget on the author's machine). It now keeps what the sweep read. Phase 4 (b) statement-level and
+(c) function-copy tiers are not built.
+
+A review board (toolchain, soundness, concurrency, benchmarking) found one wrong-verdict bug in shared
+builds — one mutant number switched on defects in two linked packages — and several smaller ones;
+each was reproduced or pinned by a test before it was fixed.

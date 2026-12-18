@@ -424,7 +424,11 @@ func NewBench(ctx context.Context, options Options) (*Bench, error) {
 	// -batch 1 is the diagnostic setting, every defect alone in a build of its own, and -against asks
 	// another suite about this package, which a chunk of this package's own tests cannot answer.
 	if options.Tester == nil && options.ChunkRunner == nil && options.Batch > 1 && options.PackageUnderTest == "" {
-		bench.chunkRunner = toolchain
+		if reason := crossBuild(os.Getenv("GOFLAGS")); reason != "" {
+			fmt.Fprintf(bench.notes, "%s, so test binaries cannot be run directly and every mutant gets a build of its own\n", reason)
+		} else {
+			bench.chunkRunner = toolchain
+		}
 	}
 	if bench.chunkRunner != nil {
 		if err := bench.prepareChunks(options.Scratch, &toolchain); err != nil {
@@ -552,6 +556,19 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 
 		observe(done, len(mutants), result)
 	}
+	// resettled tells the observer about a result that replaces one it was already told, without
+	// counting it again: a journal keeps the later line, and progress does not pass the total.
+	resettled := func(result mutant.Result) {
+		if observe == nil {
+			return
+		}
+
+		counter.Lock()
+		done := counter.done
+		counter.Unlock()
+
+		observe(done, len(mutants), result)
+	}
 
 	guards := map[string]guardFacts{}
 
@@ -673,16 +690,36 @@ func (b *Bench) Run(ctx context.Context, mutants []mutant.Mutant, observe Observ
 	// Only after everything has run, because a confirmation and the chunk it confirms finish in no
 	// particular order. A package whose chunk disagreed with a standalone trial is tried again the
 	// standalone way; those results replace the chunk's without being announced a second time.
-	if again := b.reconcile(chunks, confirmed.results, results); len(again) > 0 {
-		var redone []job
+	again, corrected := b.reconcile(chunks, confirmed.results, results)
+	for _, index := range corrected {
+		resettled(results[index])
+	}
+	if len(again) > 0 {
+		var jobs []job
 		for _, batch := range b.batches(again) {
-			redone = append(redone, batchJob(batch))
+			jobs = append(jobs, batchJob(batch))
 		}
-		b.dispatch(ctx, redone, func(finished settledTrial) {
+
+		var redone sync.Map
+		b.dispatch(ctx, jobs, func(finished settledTrial) {
+			redone.Store(finished.index, true)
 			results[finished.index] = finished.result
+			resettled(finished.result)
 		})
 
+		// A verdict the sweep has already distrusted must not survive an interruption just because
+		// the retry never reached it: abandon only fills results nobody wrote, so these are marked
+		// here, the same way.
 		if ctx.Err() != nil {
+			for _, member := range again {
+				if _, ok := redone.Load(member.index); !ok {
+					results[member.index] = mutant.Result{
+						Mutant:  member.mutant,
+						Outcome: mutant.Errored,
+						Detail:  "the sweep ended before this defect was tried again on its own",
+					}
+				}
+			}
 			b.interrupted(mutants, results)
 		}
 	}

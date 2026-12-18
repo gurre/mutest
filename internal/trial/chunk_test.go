@@ -3,11 +3,16 @@ package trial
 import (
 	"bytes"
 	"context"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/gurre/mutest/internal/mutant"
 )
@@ -28,7 +33,7 @@ func TestATestThatPanicsInAChunkIsAFailureRatherThanNoVerdict(t *testing.T) {
 		"subject_test.go": "package subject\n\nimport \"testing\"\n\nfunc TestFine(t *testing.T) {}\n\nfunc TestAt(t *testing.T) {\n\tif At([]int{1}, 3) != 1 {\n\t\tt.Fatal(\"the first value is one\")\n\t}\n}\n",
 	})
 	scratch := t.TempDir()
-	tool, err := resolveTestToJSON(scratch, Toolchain{}.environment())
+	tool, err := resolveTestToJSON(root, scratch, Toolchain{}.environment())
 	if err != nil {
 		t.Fatalf("finding test2json must succeed, got error: %v", err)
 	}
@@ -124,5 +129,276 @@ func TestAPackageWhoseTestsLookPastTheirBinaryDoesNotShareABuild(t *testing.T) {
 		if !strings.Contains(notes.String(), "subject") {
 			t.Errorf("tests importing %s: the sweep must say why the package is not shared, got %q", imported, notes.String())
 		}
+	}
+}
+
+// flippingTester passes and fails a package on alternate calls: a flaky suite.
+type flippingTester struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (f *flippingTester) Test(_ context.Context, _ string, packages []string) Reports {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.calls++
+	reports := Reports{}
+	for _, name := range packages {
+		reports[name] = Report{Passed: f.calls%2 == 0, Failed: []string{}, Tests: []string{"TestF"}, Skipped: []string{}}
+	}
+
+	return reports
+}
+
+// TestAChunkThatFellBackIsNotConfirmedAgainstItself covers a false alarm. A chunk that did not
+// build sends every member to a standalone trial, its confirmed member included, so that member is
+// tried standalone twice; with a flaky suite the two can differ, and reading that as a shared build
+// that lied would print a bug report and try the whole package again for nothing.
+func TestAChunkThatFellBackIsNotConfirmedAgainstItself(t *testing.T) {
+	scenario := drawChunkScenarioFor("p0", "build")
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example\n\ngo 1.23\n"), 0o600); err != nil {
+		t.Fatalf("writing go.mod must succeed, got error: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "p0"), 0o750); err != nil {
+		t.Fatalf("creating the package must succeed, got error: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "p0", "source.go"), []byte(runSource("p0")), 0o600); err != nil {
+		t.Fatalf("writing the source must succeed, got error: %v", err)
+	}
+
+	bench, err := NewBench(context.Background(), Options{
+		Source:      root,
+		Scratch:     t.TempDir(),
+		Width:       1,
+		Tester:      &flippingTester{},
+		Prober:      &scriptedProber{baselines: scenario.baselines, asked: map[string]int{}},
+		Typechecker: &scriptedTypechecker{},
+		ChunkRunner: &scriptedChunkRunner{scenario: scenario},
+	})
+	if err != nil {
+		t.Fatalf("preparing the bench must succeed, got error: %v", err)
+	}
+	defer bench.Close()
+	notes := &bytes.Buffer{}
+	bench.notes = notes
+
+	bench.Run(context.Background(), scenario.mutants, nil)
+
+	if strings.Contains(notes.String(), "in a shared build and") {
+		t.Errorf("a chunk that never ran must not be reported as disagreeing, got:\n%s", notes.String())
+	}
+}
+
+// drawChunkScenarioFor is a fixed chunk scenario: one healthy package, a full chunk of mutants on
+// its comparison, and the given fault.
+func drawChunkScenarioFor(name, fault string) runScenario {
+	source := runSource(name)
+	scenario := runScenario{
+		packages:   []string{name},
+		baselines:  map[string]Baseline{name: {Report: Report{Passed: true, Tests: []string{"TestF"}}}},
+		reports:    map[string]Report{name: {Passed: true}},
+		chunked:    true,
+		chunkFault: map[string]string{name: fault},
+	}
+	for index, replacement := range []string{">=", "<", "<=", "==", "!="} {
+		scenario.mutants = append(scenario.mutants, mutant.Mutant{
+			Site:        mutant.Site{Package: name, File: name + "/source.go", Line: 4, Column: index + 1, Offset: strings.Index(source, ">"), Length: 1},
+			Operator:    "generated",
+			Replacement: replacement,
+		})
+	}
+
+	return scenario
+}
+
+// TestTheJobQueueRunsMembersFirstAndEndsOnlyWhenIdle covers the queue every sweep is dispatched
+// through. Every job pushed is handed out exactly once; a queued member run is always handed out
+// before anything else, which is what bounds the chunk binaries on disk; and the queue ends only
+// when nothing is queued and nothing handed out is still running, since a running job may push
+// more. Driven from one goroutine with the pushes, pops and completions drawn in any order a
+// worker could produce.
+func TestTheJobQueueRunsMembersFirstAndEndsOnlyWhenIdle(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		queue := newJobQueue()
+		pushed, popped := map[int]bool{}, map[int]bool{}
+		running := 0
+		queuedMembers, queuedOthers := 0, 0
+		next := 0
+
+		push := func(member bool) {
+			next++
+			pushed[next] = true
+			if member {
+				queue.push(memberJob{position: next})
+				queuedMembers++
+			} else {
+				queue.push(batchJob{{index: next}})
+				queuedOthers++
+			}
+		}
+
+		for range rapid.IntRange(1, 4).Draw(t, "initial") {
+			push(rapid.Bool().Draw(t, "initial member"))
+		}
+
+		for steps := 0; steps < 200; steps++ {
+			if queuedMembers+queuedOthers == 0 {
+				if running == 0 {
+					break
+				}
+				// Nothing queued: a running job may push more or finish.
+				if rapid.Bool().Draw(t, "running job pushes") {
+					push(rapid.Bool().Draw(t, "pushed member"))
+				} else {
+					queue.done()
+					running--
+				}
+
+				continue
+			}
+
+			switch rapid.SampledFrom([]string{"pop", "push", "done"}).Draw(t, "step") {
+			case "push":
+				if running > 0 {
+					push(rapid.Bool().Draw(t, "pushed member"))
+				}
+			case "done":
+				if running > 0 {
+					queue.done()
+					running--
+				}
+			case "pop":
+				got, ok := queue.pop()
+				if !ok {
+					t.Fatalf("the queue ended with %d queued and %d running", queuedMembers+queuedOthers, running)
+				}
+				identity := 0
+				switch typed := got.(type) {
+				case memberJob:
+					identity = typed.position
+					queuedMembers--
+				case batchJob:
+					if queuedMembers > 0 {
+						t.Fatalf("another job was handed out while %d member runs were queued", queuedMembers)
+					}
+					identity = typed[0].index
+					queuedOthers--
+				}
+				if popped[identity] {
+					t.Fatalf("job %d was handed out twice", identity)
+				}
+				popped[identity] = true
+				running++
+			}
+		}
+
+		// Drain what is left the way workers would, then the queue must end.
+		for queuedMembers+queuedOthers > 0 || running > 0 {
+			if queuedMembers+queuedOthers > 0 {
+				got, _ := queue.pop()
+				if typed, member := got.(memberJob); member {
+					popped[typed.position] = true
+					queuedMembers--
+				} else {
+					popped[got.(batchJob)[0].index] = true
+					queuedOthers--
+				}
+				running++
+			}
+			queue.done()
+			running--
+		}
+		if _, ok := queue.pop(); ok {
+			t.Fatal("an idle queue must end")
+		}
+		if len(popped) != len(pushed) {
+			t.Fatalf("%d jobs pushed, %d handed out", len(pushed), len(popped))
+		}
+	})
+}
+
+// TestATestBinaryIsNamedAsTheGoCommandNamesIt covers finding what a chunk build wrote. The go
+// command names a test binary after the last element of the import path, skipping a major version
+// suffix; a chunk looking for v2.test where the go command wrote m.test falls back every time, and
+// two packages it would name alike cannot share one output directory.
+func TestATestBinaryIsNamedAsTheGoCommandNamesIt(t *testing.T) {
+	for importPath, want := range map[string]string{
+		"example.com/m":       "m.test",
+		"example.com/m/v2":    "m.test",
+		"example.com/m/a/v10": "a.test",
+		"example.com/m/v1":    "v1.test",
+		"example.com/m/v0":    "v0.test",
+		"example.com/m/vx":    "vx.test",
+		"v2":                  "v2.test",
+	} {
+		if got := testBinaryName(importPath); got != want {
+			t.Errorf("testBinaryName(%q) = %q, want %q", importPath, got, want)
+		}
+	}
+
+	if testing.Short() {
+		return
+	}
+
+	// And against the go command itself, for the case that matters.
+	root := t.TempDir()
+	for name, body := range map[string]string{
+		"go.mod":         "module example.com/m/v2\n\ngo 1.23\n",
+		"m.go":           "package m\n",
+		"m_test.go":      "package m\n\nimport \"testing\"\n\nfunc TestM(t *testing.T) {}\n",
+		"a/v3/a.go":      "package a\n",
+		"a/v3/a_test.go": "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+	} {
+		full := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatalf("creating %s must succeed, got error: %v", name, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatalf("writing %s must succeed, got error: %v", name, err)
+		}
+	}
+	output := filepath.Join(t.TempDir(), "build")
+	if err := (Toolchain{}).BuildChunk(context.Background(), root, []string{".", "a/v3"}, output); err != nil {
+		t.Fatalf("building must succeed, got error: %v", err)
+	}
+	for _, importPath := range []string{"example.com/m/v2", "example.com/m/v2/a/v3"} {
+		if _, err := os.Stat(filepath.Join(output, testBinaryName(importPath))); err != nil {
+			t.Errorf("the go command did not write %s for %s", testBinaryName(importPath), importPath)
+		}
+	}
+}
+
+// TestTheTestFlagsInGOFLAGSReachAChunksRun covers a chunk running under the same test flags as the
+// probe and the standalone trials. go test forwards these from GOFLAGS to the test binary; a chunk
+// that did not would run every test where the others ran under -short, and read a different suite.
+func TestTheTestFlagsInGOFLAGSReachAChunksRun(t *testing.T) {
+	got := testFlagsFromGOFLAGS("-trimpath -short -tags=integration -run=^TestFast -count=1 --parallel=2")
+	want := []string{"-test.short", "-test.run=^TestFast", "-test.parallel=2"}
+	if !slices.Equal(got, want) {
+		t.Errorf("testFlagsFromGOFLAGS = %v, want %v", got, want)
+	}
+}
+
+// TestABuildForAnotherMachineDoesNotShareBuilds covers when a test binary cannot simply be run: a
+// GOOS or GOARCH other than this machine's, or an -exec wrapper, which go test would run it
+// through. Each chunk would build and then fail its check; saying so once and not trying is cheaper
+// than failing every chunk.
+func TestABuildForAnotherMachineDoesNotShareBuilds(t *testing.T) {
+	if crossBuild("-trimpath") != "" {
+		t.Skip("this machine's environment already names another GOOS or GOARCH")
+	}
+	if crossBuild("-trimpath -exec=qemu") == "" {
+		t.Error("an -exec wrapper must turn shared builds off")
+	}
+
+	other := "plan9"
+	if runtime.GOOS == other {
+		other = "linux"
+	}
+	t.Setenv("GOOS", other)
+	if crossBuild("") == "" {
+		t.Errorf("GOOS=%s on %s must turn shared builds off", other, runtime.GOOS)
 	}
 }

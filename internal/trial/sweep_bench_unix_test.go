@@ -35,8 +35,8 @@ var (
 	benchCacheOnce sync.Once
 	benchCacheDir  string
 	benchCacheErr  error
-	// benchSalt numbers the fixture rewrites. Process-wide and seeded from the clock, so no two
-	// iterations — in this run or an earlier one against the same cache — compile the same source.
+	// benchSalt numbers the fixture rewrites. Process-wide, so no two iterations of any benchmark
+	// in this test binary compile the same source into the cache they share.
 	benchSalt atomic.Int64
 )
 
@@ -63,17 +63,23 @@ func benchCache(b *testing.B) string {
 	return benchCacheDir
 }
 
-// childCPU is the processor time every child this process has waited for has used, the go
-// commands and everything they in turn waited for — compilers, linkers, vet and test binaries.
-func childCPU(b *testing.B) time.Duration {
+// processCPU is the processor time this process and every child it has waited for have used: the
+// go commands and everything they waited for — compilers, linkers and test binaries — and the work
+// the sweep does itself, which the in-process type check and the shared-build rewrite moved here
+// from the go command. Counting only the children would credit those moves as savings.
+func processCPU(b *testing.B) time.Duration {
 	b.Helper()
 
-	var usage syscall.Rusage
-	if err := syscall.Getrusage(syscall.RUSAGE_CHILDREN, &usage); err != nil {
-		b.Fatalf("reading child resource usage must succeed, got error: %v", err)
+	total := time.Duration(0)
+	for _, who := range []int{syscall.RUSAGE_CHILDREN, syscall.RUSAGE_SELF} {
+		var usage syscall.Rusage
+		if err := syscall.Getrusage(who, &usage); err != nil {
+			b.Fatalf("reading resource usage must succeed, got error: %v", err)
+		}
+		total += time.Duration(usage.Utime.Nano() + usage.Stime.Nano())
 	}
 
-	return time.Duration(usage.Utime.Nano() + usage.Stime.Nano())
+	return total
 }
 
 // diskUsage is the bytes and the files under a directory.
@@ -122,12 +128,10 @@ type sweepMeter struct {
 	// so subtracting the sum of their times would count the same seconds more than once.
 	overhead time.Duration
 
-	// Taken when the first trial starts, which is after every probe has finished: what changes
-	// after it is what the trials cost on their own.
+	// Taken when the first trial or chunk build starts, which is after every probe and the type
+	// check: what the processor spends after it is what the trials cost on their own.
 	trialsStarted bool
 	cpuAtTrials   time.Duration
-	cacheAtTrials int64
-	filesAtTrials int64
 }
 
 func (m *sweepMeter) trialStarting() {
@@ -135,8 +139,7 @@ func (m *sweepMeter) trialStarting() {
 		return
 	}
 	m.trialsStarted = true
-	m.cpuAtTrials = childCPU(m.b)
-	m.cacheAtTrials, m.filesAtTrials = diskUsage(m.b, m.cache)
+	m.cpuAtTrials = processCPU(m.b)
 }
 
 // meteredToolchain is the real toolchain with a meter on it. It is passed as the bench's tester and
@@ -253,7 +256,9 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 	root := b.TempDir()
 	writeFixture(b, root, shape, int(benchSalt.Add(1)))
 	mutants := fixtureMutants(b, root, shape, perPackage)
-	testToJSON, err := resolveTestToJSON(b.TempDir(), Toolchain{}.environment())
+	// Into the private cache: the go command may build test2json, and that must not land in the
+	// developer's own.
+	testToJSON, err := resolveTestToJSON(root, b.TempDir(), append(Toolchain{}.environment(), "GOCACHE="+cache))
 	if err != nil {
 		b.Fatalf("finding test2json must succeed, got error: %v", err)
 	}
@@ -273,7 +278,10 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 		typechecker := typecheck.Module{Dir: root, Environment: metered.toolchain.environment(), Workers: width}
 		metered.toolchain.TestToJSON = testToJSON
 
-		cpuBefore := childCPU(b)
+		// The whole sweep, setup and probes included: a probe compiles the packages under test with
+		// coverage, and the type check compiles export data, and a sweep pays for both every time.
+		cacheBefore, filesBefore := diskUsage(b, cache)
+		cpuBefore := processCPU(b)
 		started := time.Now()
 
 		bench, err := NewBench(context.Background(), Options{
@@ -294,7 +302,7 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 
 		results, _ := bench.Run(context.Background(), mutants, nil)
 		wall := time.Since(started)
-		cpu := childCPU(b) - cpuBefore
+		cpu := processCPU(b) - cpuBefore
 		if err := bench.Close(); err != nil {
 			b.Fatalf("closing the bench must succeed, got error: %v", err)
 		}
@@ -308,7 +316,7 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 		cacheAfter, filesAfter := diskUsage(b, cache)
 		trialCPU := time.Duration(0)
 		if meter.trialsStarted {
-			trialCPU = childCPU(b) - meter.cpuAtTrials
+			trialCPU = processCPU(b) - meter.cpuAtTrials
 		}
 
 		return sweepCost{
@@ -325,8 +333,8 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 			invocations:   meter.invocations,
 			testElapsed:   meter.testElapsed,
 			overhead:      meter.overhead,
-			cacheGrowth:   cacheAfter - meter.cacheAtTrials,
-			cacheNewFiles: filesAfter - meter.filesAtTrials,
+			cacheGrowth:   cacheAfter - cacheBefore,
+			cacheNewFiles: filesAfter - filesBefore,
 		}
 	}
 
@@ -368,7 +376,7 @@ func benchmarkSweep(b *testing.B, shape fixtureShape, perPackage, width int) {
 	b.ReportMetric(perMutant(float64(total.cacheGrowth)/(1<<20)), "cache-MB/mutant")
 	b.ReportMetric(perMutant(float64(total.cacheNewFiles)), "cache-files/mutant")
 	b.ReportMetric(perMutant(milliseconds(total.wall)), "ms/mutant")
-	b.ReportMetric(perMutant(float64(total.invocations)), "invocations/mutant")
+	b.ReportMetric(perMutant(float64(total.invocations)), "trial-invocations/mutant")
 	b.ReportMetric(perMutant(float64(total.chunkBuilds)), "chunk-builds/mutant")
 	b.ReportMetric(perMutant(float64(total.binaryRuns)), "binary-runs/mutant")
 	b.ReportMetric(perMutant(milliseconds(total.overhead)), "go-overhead-ms/mutant")
@@ -468,10 +476,10 @@ func BenchmarkTrialPhases(b *testing.B) {
 	}
 
 	trial := func() (phases, bool) {
-		cpuBefore := childCPU(b)
+		cpuBefore := processCPU(b)
 		started := time.Now()
 		reports, _, _ := toolchain.execute(context.Background(), root, []string{target}, "-debug-actiongraph="+graphFile)
-		measured := phases{wall: time.Since(started), cpu: childCPU(b) - cpuBefore}
+		measured := phases{wall: time.Since(started), cpu: processCPU(b) - cpuBefore}
 		if _, ok := reports[target]; !ok {
 			b.Fatalf("the trial must reach a verdict about %s, or this measures a broken path", target)
 		}

@@ -126,7 +126,9 @@ func (t Toolchain) Probe(ctx context.Context, moduleDir string, requests []Probe
 	for _, request := range requests {
 		packages = append(packages, request.TestPackage)
 	}
-	profilePath := requests[0].ProfilePath
+	// A path of its own, beside the first request's: a member probed again alone writes its own
+	// profile, and writing it here would replace the merged one before the others have read it.
+	profilePath := requests[0].ProfilePath + ".shared"
 	reports, elapsed, _ := t.execute(ctx, moduleDir, packages, "-coverprofile", profilePath)
 
 	// Read at most once, and only if some member needs it.
