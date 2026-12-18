@@ -295,7 +295,10 @@ diffed) before the phase is kept.
 - A copy of this plan is committed with the first change as `docs/plan-trial-performance.md`.
   Commits stay local; nothing is pushed without being asked (the repository is public).
 
-## Phase 0 measurements (Apple M4 Pro, Go 1.27.2, 6 runs, medians)
+## Phase 0 measurements (Apple M4 Pro, Go 1.27.2, 6 runs, medians; first metric definitions)
+
+Measured with the first definitions: CPU of child processes only, and cache growth from the first
+trial on. The end-to-end table under Results uses the later ones and is not directly comparable.
 
 | Metric | One heavy package (24 mutants) | Sixteen packages (48 mutants) |
 |--------|-------------------------------|-------------------------------|
@@ -308,8 +311,10 @@ diffed) before the phase is kept.
 | setup-ms | 28 | 52 |
 
 One trial of the heavy package (`BenchmarkTrialPhases`): 564 ms CPU, of which compile 43, vet 20,
-link 122 and everything else 382 — the go command loading and hashing the graph, and the test
-binary. Two packages are recompiled per defect. On macOS a freshly linked binary also waits about
+link 122 and everything else 382. "Everything else" is a residual: it holds the go command's own work
+and the test binary's, and a test binary run alone measured close to zero on this fixture, which is
+the only evidence that most of it is the go command. One sample of the same benchmark later gave
+407 ms, so single samples vary by about a quarter. Two packages are recompiled per defect. On macOS a freshly linked binary also waits about
 190 ms of wall clock on its first exec, and `go test` links into a new directory every time.
 
 Tier shares over this module's 2971 mutants (operators mapped provisionally): inlineCondition
@@ -322,7 +327,10 @@ from the generated benchmark module, whose tests take microseconds: compile and 
 more than they would a suite that takes seconds, so these are not production estimates. CPU counts
 this process as well as its children, so work moved in-process is not credited as saved.
 
-Step by step, each against the step before, on the shape stated:
+Step by step, each against the step before, on the shape stated. These rows were measured with the
+first definitions — child CPU only, cache from the first trial — so moves into this process and
+compile output written during setup are not counted; step 2 and step 4 look better here than they
+would under the later definitions:
 
 | Step | Shape | Effect (p=0.002 unless stated) |
 |------|-------|--------------------------------|
@@ -333,12 +341,18 @@ Step by step, each against the step before, on the shape stated:
 | 4 shared builds | 16 × 12 | cpu −38%, cache −53%, trial invocations −57% |
 
 End to end on the final shapes, final code against the same code with vet on, no type check and no
-shared builds (probe sharing stayed on in both):
+shared builds (probe sharing stayed on in both): This uses the later definitions — this process's CPU as
+well as its children's, and cache growth over the whole sweep, which is why its cache figures differ
+from the step rows for the same change. "Cache" is the build cache: the shared builds' test
+binaries live in the scratch directory instead, at most a few at a time, and are not counted.
 
 | Shape | cpu-s/mutant | cache KiB/mutant | cache files/mutant | trial invocations/mutant |
 |-------|-------------|------------------|--------------------|--------------------------|
 | one package, 24 mutants | 0.357 → 0.119 (−67%) | 182 → 73 (−60%) | 6.3 → 2.1 | 0.58 → 0.17 |
 | 16 packages × 12 | 0.115 → 0.070 (−40%) | 116 → 63 (−46%) | 7.9 → 3.5 | 0.073 → 0.031 |
+
+The two sides ran as back-to-back blocks rather than interleaved, so the 16-package result was
+repeated with the order reversed — final code first — and gave −40.1% CPU and −46% cache again.
 
 By hand on this module, shared builds against -batch 1 with a warm private cache and alternating
 order: internal/mutant (43 mutants) CPU −35%, internal/coverage (148) −57%, verdicts identical, no
