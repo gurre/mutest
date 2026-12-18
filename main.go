@@ -370,6 +370,10 @@ tests — a package's suite is usually quick, and starting the go command and wo
 is most of the clock — so the invocation is what is worth economising, and it costs the same however
 many packages it names. -batch is how many share one.
 
+Vet is not run. go test reports a vet finding as a build failure, so a defect only vet objected to
+would be called invalid and dropped from the findings — and vet is a second type-check of every
+defect, paid on every trial, for an answer a sweep must not act on.
+
 Two defects are only ever tried together when neither package can reach the other, imports and
 test imports included. A package's test binary contains everything it imports, so a package tested
 alongside one it links would run with somebody else's defect in place and the failure would be

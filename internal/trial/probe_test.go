@@ -590,3 +590,23 @@ func TestADirectoryThatCannotBeReadCountsAsHavingTests(t *testing.T) {
 		t.Error("a directory the harness cannot read must not be reported as having no tests")
 	}
 }
+
+// TestAPackageOnlyVetObjectsToIsMeasuredRatherThanCalledBroken covers the real go command's side of
+// turning vet off. A package that compiles, whose tests pass, and which vet would flag, used to come
+// back as a build failure — every mutant in it unmeasured, the report saying it does not build. It
+// builds; only a run of the real toolchain can show that the harness now says so.
+func TestAPackageOnlyVetObjectsToIsMeasuredRatherThanCalledBroken(t *testing.T) {
+	root := realModule(t, "subject", map[string]string{
+		"subject.go":      "package subject\n\nimport \"fmt\"\n\nfunc Label(n string) string {\n\treturn fmt.Sprintf(\"%d\", n)\n}\n",
+		"subject_test.go": "package subject\n\nimport \"testing\"\n\nfunc TestLabel(t *testing.T) {\n\tif Label(\"x\") == \"\" {\n\t\tt.Fatal(\"a label is never empty\")\n\t}\n}\n",
+	})
+
+	baseline := Toolchain{}.Probe(context.Background(), root, ProbeRequest{
+		TestPackage: "subject",
+		ProfilePath: filepath.Join(t.TempDir(), "subject.cover"),
+	})
+
+	if baseline.CompileFailed || !baseline.Passed {
+		t.Errorf("a package that compiles and passes must be measurable whatever vet thinks of it, got compile failed %v passed %v", baseline.CompileFailed, baseline.Passed)
+	}
+}

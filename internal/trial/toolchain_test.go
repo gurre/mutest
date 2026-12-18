@@ -560,3 +560,19 @@ func BenchmarkClassifyingOneTrialsStream(b *testing.B) {
 		}
 	}
 }
+
+// TestNoInvocationRunsVet covers what a trial asks the go command for. go test vets every package
+// it tests unless told not to, and reports a vet finding exactly as it reports a compile error: a
+// build failure. So a mutant that only vet objected to — an emptied format string — was recorded
+// as invalid and dropped from the findings, and a package with one vet finding in its unmutated
+// code was reported as one that does not build. Vet is also a second type-check of every mutant,
+// paid in CPU on every trial, for an answer a mutation sweep must not act on.
+func TestNoInvocationRunsVet(t *testing.T) {
+	for _, extra := range [][]string{nil, {"-coverprofile", "out"}} {
+		arguments := Toolchain{Parallelism: 4}.arguments(time.Minute, []string{"subject"}, extra)
+
+		if !slices.Contains(arguments, "-vet=off") {
+			t.Errorf("every invocation, trial or probe, must turn vet off, got %v", arguments)
+		}
+	}
+}

@@ -241,7 +241,11 @@ func (t Toolchain) environment() []string {
 //
 //	args := Toolchain{Parallelism: 4}.arguments(time.Minute, []string{"mutation"}, nil)
 func (t Toolchain) arguments(budget time.Duration, packages, extra []string) []string {
-	arguments := []string{"test", "-count=1", "-json", "-timeout", budget.String()}
+	// -vet=off because go test reports a vet finding the way it reports a compile error, as a build
+	// failure. A mutant that only vet objected to would be recorded as invalid and dropped from the
+	// findings, and a package with a vet finding in its unmutated code would be reported as one that
+	// does not build. Vet is also a second type-check of every mutant, paid on every trial.
+	arguments := []string{"test", "-count=1", "-json", "-vet=off", "-timeout", budget.String()}
 
 	// -p because the go command's own default is a process per core. It assumes it is the only
 	// build on the machine, and under a sweep it is one of -jobs of them, so without this the
