@@ -33,7 +33,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 
@@ -95,23 +94,22 @@ type Ledger struct {
 
 // key names one defect within a fingerprint. Offsets are stable while the fingerprint is, because
 // any edit to the file changes the fingerprint.
+// The text it replaces is not part of it: the file is byte-identical, so the span says what that is.
 type key struct {
-	File        string `json:"file"`
-	Offset      int    `json:"offset"`
-	Length      int    `json:"length"`
-	Operator    string `json:"operator"`
-	Original    string `json:"original"`
-	Replacement string `json:"replacement"`
+	File        string
+	Operator    string
+	Replacement string
+	Offset      int
+	Length      int
 }
 
 func keyOf(defect mutant.Mutant) key {
 	return key{
 		File:        defect.Site.File,
+		Operator:    defect.Operator,
+		Replacement: defect.Replacement,
 		Offset:      defect.Site.Offset,
 		Length:      defect.Site.Length,
-		Operator:    defect.Operator,
-		Original:    defect.Original,
-		Replacement: defect.Replacement,
 	}
 }
 
@@ -154,15 +152,18 @@ func Open(path string, current map[string]Fingerprint) (*Ledger, error) {
 
 	// Only the lock holder creates these, so any it does not hold was left by a sweep killed between
 	// writing a rewrite and renaming it into place.
-	orphans, err := filepath.Glob(path + ".*")
+	// Listed rather than globbed: a cache directory under a home with [ or * in its name would
+	// read as a pattern.
+	siblings, err := os.ReadDir(filepath.Dir(path))
 	if err != nil {
 		return nil, fmt.Errorf("looking for abandoned rewrites of the verdicts: %w", err)
 	}
-	for _, orphan := range orphans {
-		if orphan == path+".lock" {
+	for _, sibling := range siblings {
+		name := sibling.Name()
+		if !strings.HasPrefix(name, filepath.Base(path)+".") || name == filepath.Base(path)+".lock" {
 			continue
 		}
-		if err := os.Remove(orphan); err != nil {
+		if err := os.Remove(filepath.Join(filepath.Dir(path), name)); err != nil {
 			return nil, fmt.Errorf("removing an abandoned rewrite of the verdicts: %w", err)
 		}
 	}
@@ -270,16 +271,6 @@ func (l *Ledger) RecordVerdict(fingerprint Fingerprint, result mutant.Result) er
 	return l.append(verdict{Fingerprint: fingerprint, Result: result})
 }
 
-// Forget withdraws any verdict recorded for a defect under a fingerprint, so the next sweep tries
-// it again. It is for a verdict this sweep reported but could not check before it stopped.
-//
-// Example:
-//
-//	err := book.Forget(prints[defect.Site.Package], defect, "the sweep stopped before checking it")
-func (l *Ledger) Forget(fingerprint Fingerprint, defect mutant.Mutant, why string) error {
-	return l.RecordVerdict(fingerprint, mutant.Result{Mutant: defect, Outcome: mutant.Errored, Detail: why})
-}
-
 // errDetached is what a ledger that could not be opened says when asked to keep something.
 var errDetached = errors.New("there is no ledger to keep verdicts in")
 
@@ -291,7 +282,8 @@ var errDetached = errors.New("there is no ledger to keep verdicts in")
 //
 //	book := ledger.Detached()
 func Detached() *Ledger {
-	return &Ledger{verdicts: map[verdictKey]mutant.Result{}, suites: map[suiteKey]scorecard.Suite{}}
+	// Its maps stay nil, which reads as empty; it is never written to.
+	return &Ledger{}
 }
 
 // RecordSuite appends what a package's unmutated run found. Only a suite the report could measure
@@ -348,24 +340,9 @@ func (l *Ledger) append(recorded entry) error {
 
 // compact rewrites the file as what was folded from it, through a temporary file renamed into
 // place, so a sweep killed half way through leaves the old file and never half of the new one.
-// The caller holds the lock.
+// The caller holds the lock. The order of the lines is not kept: one line per defect is what the
+// fold leaves, and no two say anything about the same one.
 func (l *Ledger) compact() error {
-	verdictKeys := make([]verdictKey, 0, len(l.verdicts))
-	for found := range l.verdicts {
-		verdictKeys = append(verdictKeys, found)
-	}
-	slices.SortFunc(verdictKeys, func(a, b verdictKey) int {
-		return strings.Compare(sortable(a), sortable(b))
-	})
-
-	suiteKeys := make([]suiteKey, 0, len(l.suites))
-	for found := range l.suites {
-		suiteKeys = append(suiteKeys, found)
-	}
-	slices.SortFunc(suiteKeys, func(a, b suiteKey) int {
-		return strings.Compare(string(a.fingerprint)+"\x00"+a.packageDir, string(b.fingerprint)+"\x00"+b.packageDir)
-	})
-
 	temporary, err := os.CreateTemp(filepath.Dir(l.path), filepath.Base(l.path)+".*")
 	if err != nil {
 		return fmt.Errorf("rewriting the verdicts: %w", err)
@@ -375,8 +352,8 @@ func (l *Ledger) compact() error {
 	}
 
 	out := bufio.NewWriter(temporary)
-	for _, found := range suiteKeys {
-		line, err := encode(suite{Fingerprint: found.fingerprint, Suite: l.suites[found]})
+	for found, kept := range l.suites {
+		line, err := encode(suite{Fingerprint: found.fingerprint, Suite: kept})
 		if err != nil {
 			return abandon(err)
 		}
@@ -384,8 +361,8 @@ func (l *Ledger) compact() error {
 			return abandon(fmt.Errorf("rewriting the verdicts: %w", err))
 		}
 	}
-	for _, found := range verdictKeys {
-		line, err := encode(verdict{Fingerprint: found.fingerprint, Result: l.verdicts[found]})
+	for found, kept := range l.verdicts {
+		line, err := encode(verdict{Fingerprint: found.fingerprint, Result: kept})
 		if err != nil {
 			return abandon(err)
 		}
@@ -404,10 +381,6 @@ func (l *Ledger) compact() error {
 	}
 
 	return nil
-}
-
-func sortable(found verdictKey) string {
-	return fmt.Sprintf("%s\x00%s\x00%012d\x00%s\x00%s", found.fingerprint, found.defect.File, found.defect.Offset, found.defect.Operator, found.defect.Replacement)
 }
 
 // lock takes the advisory lock beside the ledger, waiting for it, and returns its release.

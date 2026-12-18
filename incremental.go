@@ -39,6 +39,13 @@ type settlement struct {
 	reused   []mutant.Result
 	pending  []mutant.Mutant
 
+	// shared are the pending defects that may share a build, whose verdicts are held until the
+	// sweep finishes; markShared fills it before the bench runs and nothing writes it after.
+	shared map[sharedKey]bool
+	// held are those verdicts, the latest for each defect.
+	held    map[sharedKey]mutant.Result
+	holding sync.Mutex
+
 	// refused says once that a verdict could not be kept, rather than once per verdict.
 	refused sync.Once
 }
@@ -129,6 +136,8 @@ func settle(mutants []mutant.Mutant, known kept) *settlement {
 		accepted:     []mutant.Result{},
 		reused:       []mutant.Result{},
 		pending:      []mutant.Mutant{},
+		shared:       map[sharedKey]bool{},
+		held:         map[sharedKey]mutant.Result{},
 	}
 	book, prints := known.book, known.prints
 	byPackage := map[string][]mutant.Mutant{}
@@ -191,16 +200,58 @@ func (s *settlement) say() {
 
 // record keeps a fresh verdict as it lands. A ledger that cannot be written is said once and the
 // sweep carries on: the verdicts are still reported, only the next sweep will try them again.
+//
+// A verdict for a defect that may have shared a build is held rather than written: the bench
+// checks those against builds of their own only once every trial has run, and sends its
+// corrections through here too. release writes them once the sweep has finished, so a sweep killed
+// outright leaves none of them on disk unchecked.
 func (s *settlement) record(result mutant.Result) {
 	print, known := s.kept.prints[result.Mutant.Site.Package]
 	if !known {
 		return
 	}
+	if key := sharedKeyOf(result.Mutant); s.shared[key] {
+		s.holding.Lock()
+		s.held[key] = result
+		s.holding.Unlock()
+
+		return
+	}
+	s.keep(print, result)
+}
+
+func (s *settlement) keep(print ledger.Fingerprint, result mutant.Result) {
 	if err := s.kept.book.RecordVerdict(print, result); err != nil {
 		s.refused.Do(func() {
 			fmt.Fprintln(errOut, "mutest: verdicts will not be kept for the next sweep:", err)
 		})
 	}
+}
+
+// release writes the held verdicts of a sweep that finished, by which time the bench has checked
+// every shared build and corrected what disagreed. A sweep that stopped early writes none of them,
+// says so, and the next sweep tries them again.
+//
+// Gravestone: holding goes once the bench tells its observer which verdicts are provisional, or
+// sends a shared build's verdicts only once they are checked. Until then the shared set is
+// estimated from the schema, and never smaller than what the bench shares.
+func (s *settlement) release(fault error) {
+	s.holding.Lock()
+	defer s.holding.Unlock()
+
+	if fault != nil {
+		if len(s.held) > 0 {
+			fmt.Fprintf(errOut, "%d verdicts from shared builds were not checked before the sweep stopped; the next sweep tries them again\n", len(s.held))
+		}
+		clear(s.held)
+
+		return
+	}
+
+	for _, result := range s.held {
+		s.keep(s.kept.prints[result.Mutant.Site.Package], result)
+	}
+	clear(s.held)
 }
 
 // merge puts the accepted, the reused and the fresh together into one report, keeps the fresh
@@ -290,59 +341,44 @@ func (s *settlement) recheck(module string) {
 	}
 }
 
-// forgetUnchecked withdraws the fresh verdicts a sweep that stopped early may not have checked.
+// sharedKey names a defect by its site, operator and replacement.
+type sharedKey struct {
+	site        mutant.Site
+	operator    string
+	replacement string
+}
+
+func sharedKeyOf(defect mutant.Mutant) sharedKey {
+	return sharedKey{site: defect.Site, operator: defect.Operator, replacement: defect.Replacement}
+}
+
+// markShared works out which pending defects may share a build.
 //
-// The bench compiles a package's defects in conditions into one shared test binary, and checks
-// those verdicts against builds of their own only once every trial has run; a sweep stopped before
-// then reports them unchecked. Which defects shared a build is the bench's to know, so this takes
-// every defect the schema would let share one — never fewer than the bench shared — and forgets
-// each fresh verdict among them, so the next sweep tries them again.
-//
-// Gravestone: this goes once the bench tells its observer which verdicts are provisional, or holds
-// a shared build's verdicts back until they are checked. Until then a sweep stopped early keeps
-// only the verdicts of defects that had a build of their own.
-func (s *settlement) forgetUnchecked(module string, fresh []mutant.Result) {
-	byPackage := map[string][]mutant.Mutant{}
+// Which ones the bench shares is the bench's to decide, after filters of its own, but every one is
+// a defect the schema lays into a chunk. The schema sets a defect apart for reasons of its own —
+// not in a condition, in a constant — and, depending on its neighbours, for sitting inside another
+// defect's condition; so each defect is laid out alone, where no neighbour can set it apart, and
+// the set is never smaller than the bench's whatever subset it lays. A package whose sources cannot
+// be read counts as shared throughout: holding a verdict costs a trial, keeping one unchecked could
+// cost a verdict.
+func (s *settlement) markShared(module string) {
+	sources := map[string]map[string][]byte{}
+	unreadable := map[string]bool{}
+
 	for _, candidate := range s.pending {
-		byPackage[candidate.Site.Package] = append(byPackage[candidate.Site.Package], candidate)
-	}
-
-	shared := map[mutant.Site]map[string]bool{}
-	for pkg, members := range byPackage {
-		sources, err := packageSourcesOf(module, pkg)
-		layout := schema.Layout{}
-		if err == nil {
-			layout = schema.Lay(sources, members)
-		}
-		standalone := map[int]bool{}
-		for _, index := range layout.Standalone {
-			standalone[index] = true
-		}
-		for index, member := range members {
-			// Unreadable sources count as shared: forgetting costs a trial, keeping costs a verdict.
-			if err == nil && standalone[index] {
-				continue
+		pkg := candidate.Site.Package
+		if _, read := sources[pkg]; !read && !unreadable[pkg] {
+			found, err := packageSourcesOf(module, pkg)
+			if err != nil {
+				unreadable[pkg] = true
+			} else {
+				sources[pkg] = found
 			}
-			if shared[member.Site] == nil {
-				shared[member.Site] = map[string]bool{}
-			}
-			shared[member.Site][member.Operator+"\x00"+member.Replacement] = true
 		}
-	}
-
-	for _, result := range fresh {
-		if !ledger.Cacheable(result.Outcome) || !shared[result.Mutant.Site][result.Mutant.Operator+"\x00"+result.Mutant.Replacement] {
+		if !unreadable[pkg] && len(schema.Lay(sources[pkg], []mutant.Mutant{candidate}).Standalone) == 1 {
 			continue
 		}
-		print, known := s.kept.prints[result.Mutant.Site.Package]
-		if !known {
-			continue
-		}
-		if err := s.kept.book.Forget(print, result.Mutant, "the sweep stopped before this shared build's verdict was checked"); err != nil {
-			s.refused.Do(func() {
-				fmt.Fprintln(errOut, "mutest: verdicts will not be kept for the next sweep:", err)
-			})
-		}
+		s.shared[sharedKeyOf(candidate)] = true
 	}
 }
 
@@ -408,6 +444,7 @@ func tryPending(ctx context.Context, module string, options *settings, cache *bu
 
 	// After the copies exist and before anything is recorded: what the trials run is the copies.
 	settled.recheck(module)
+	settled.markShared(module)
 
 	progress := newProgress(started)
 
@@ -418,9 +455,7 @@ func tryPending(ctx context.Context, module string, options *settings, cache *bu
 	})
 
 	fault := bench.Fault()
-	if fault != nil {
-		settled.forgetUnchecked(module, results)
-	}
+	settled.release(fault)
 
 	return tried{results: results, packages: packages, fault: fault}, nil
 }

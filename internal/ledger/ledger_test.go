@@ -328,11 +328,20 @@ func TestADistrustedVerdictIsWithdrawnByWhatReplacedIt(t *testing.T) {
 	if err := book.RecordVerdict("one", mutant.Result{Mutant: defect, Outcome: mutant.Survived}); err != nil {
 		t.Fatalf("recording: %v", err)
 	}
-	if err := book.Forget("one", defect, "the sweep stopped before checking it"); err != nil {
-		t.Fatalf("forgetting: %v", err)
+	if err := book.RecordVerdict("one", mutant.Result{Mutant: defect, Outcome: mutant.Errored, Detail: "the sweep ended before this defect was tried again on its own"}); err != nil {
+		t.Fatalf("recording the abandoned retry: %v", err)
 	}
 	if _, ok := openAt(t, path, map[string]Fingerprint{}).Verdict("one", defect); ok {
-		t.Error("a forgotten verdict was reused")
+		t.Error("a survivor replaced by an abandoned retry was reused")
+	}
+
+	// And the reverse: a reusable verdict after a withdrawn one is reused, so withdrawal is not
+	// permanent for the defect.
+	if err := book.RecordVerdict("one", mutant.Result{Mutant: defect, Outcome: mutant.Killed}); err != nil {
+		t.Fatalf("recording: %v", err)
+	}
+	if got, ok := openAt(t, path, map[string]Fingerprint{}).Verdict("one", defect); !ok || got.Outcome != mutant.Killed {
+		t.Errorf("a verdict recorded after a withdrawal was not reused: %+v, %v", got, ok)
 	}
 }
 
@@ -371,5 +380,99 @@ func TestADetachedLedgerReusesNothingAndSaysSo(t *testing.T) {
 	}
 	if err := book.RecordSuite("one", scorecard.Suite{Package: "a"}); err == nil {
 		t.Error("recording a suite into a detached ledger must say it kept nothing")
+	}
+}
+
+// TestWithoutACacheHomeTheLedgerIsUnderTheUsersCache covers the fallback location. It exists because
+// most machines set no XDG_CACHE_HOME, and a ledger there that fell back to somewhere else would
+// leave every sweep starting over.
+func TestWithoutACacheHomeTheLedgerIsUnderTheUsersCache(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", "")
+	t.Setenv("HOME", home)
+
+	path, err := Location("/a/module")
+	if err != nil {
+		t.Fatalf("locating: %v", err)
+	}
+	if want := filepath.Join(home, ".cache", "mutest", "verdicts") + string(filepath.Separator); !strings.HasPrefix(path, want) {
+		t.Errorf("want the ledger under %s, got %s", want, path)
+	}
+}
+
+// TestASuiteSurvivesRewritesAndGoesWithItsFingerprint covers suites through compaction. It exists
+// because a suite lost in a rewrite makes the next sweep re-try a whole package it had decided, and
+// a stale one kept would be a report about tests that changed.
+func TestASuiteSurvivesRewritesAndGoesWithItsFingerprint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "verdicts.jsonl")
+	book := openAt(t, path, map[string]Fingerprint{})
+	if err := book.RecordSuite("one", scorecard.Suite{Package: "a", Tests: []string{"TestA"}}); err != nil {
+		t.Fatalf("recording: %v", err)
+	}
+
+	openAt(t, path, map[string]Fingerprint{"a": "one"})
+	if _, ok := openAt(t, path, map[string]Fingerprint{"a": "one"}).Suite("one", "a"); !ok {
+		t.Error("a current suite did not survive two rewrites")
+	}
+
+	openAt(t, path, map[string]Fingerprint{"a": "two"})
+	if _, ok := openAt(t, path, map[string]Fingerprint{}).Suite("one", "a"); ok {
+		t.Error("a suite whose package was fingerprinted differently was kept")
+	}
+}
+
+// TestOpeningKeepsTheLockFileItself covers the orphan cleanup's one exception. It exists because a
+// lock file removed and recreated while another sweep holds the old one gives two sweeps two
+// different locks, and then nothing stops one rewriting the file under the other's append.
+func TestOpeningKeepsTheLockFileItself(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "verdicts.jsonl")
+	openAt(t, path, map[string]Fingerprint{})
+	before, err := os.Stat(path + ".lock")
+	if err != nil {
+		t.Fatalf("the lock file must exist: %v", err)
+	}
+
+	openAt(t, path, map[string]Fingerprint{})
+	after, err := os.Stat(path + ".lock")
+	if err != nil {
+		t.Fatalf("the lock file must still exist: %v", err)
+	}
+	if !os.SameFile(before, after) {
+		t.Error("opening replaced the lock file, so a sweep holding the old one no longer excludes this one")
+	}
+}
+
+// TestDefectsThatDifferAnywhereInTheirKeyDoNotShareAVerdict covers the key. It exists because two
+// defects at one offset — a statement removed and a defer removed, a span and its swap — that read
+// each other's verdicts would report one's kill as the other's.
+func TestDefectsThatDifferAnywhereInTheirKeyDoNotShareAVerdict(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "verdicts.jsonl")
+	book := openAt(t, path, map[string]Fingerprint{})
+
+	recorded := defectAt("a", 5)
+	recorded.Site.Length = 3
+	if err := book.RecordVerdict("one", mutant.Result{Mutant: recorded, Outcome: mutant.Killed}); err != nil {
+		t.Fatalf("recording: %v", err)
+	}
+	reopened := openAt(t, path, map[string]Fingerprint{})
+
+	longer := recorded
+	longer.Site.Length = 4
+	swapped := recorded
+	swapped.Site.Offset, swapped.Site.Length = 3, 5
+	other := recorded
+	other.Operator = "remove-statement"
+	replaced := recorded
+	replaced.Replacement = "*"
+	elsewhere := recorded
+	elsewhere.Site.File = "a/y.go"
+
+	for name, defect := range map[string]mutant.Mutant{"length": longer, "offset and length swapped": swapped, "operator": other, "replacement": replaced, "file": elsewhere} {
+		if _, ok := reopened.Verdict("one", defect); ok {
+			t.Errorf("a defect differing in %s read the recorded one's verdict", name)
+		}
+	}
+	if _, ok := reopened.Verdict("one", recorded); !ok {
+		t.Error("the recorded defect itself must read its verdict, or this test checks nothing")
 	}
 }

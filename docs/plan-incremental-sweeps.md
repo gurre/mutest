@@ -170,3 +170,18 @@ Agent time estimate: about 2–3 hours including sweeps.
   - a ledger that could not be opened refused the sweep; now it warns and the sweep runs uncached.
   - smaller items: rewrites orphaned by a kill are removed, each appended line starts on a new line,
     a stale directive is reported at the line it is written on, and `-files` narrows those warnings.
+- Second review round: forgetting after a fault does not survive SIGKILL, and laying all pending
+  defects out together is not a superset of what the bench shares. The schema sets a defect apart
+  for its neighbours only, so a smaller set can share what a larger one would not. Replaced by
+  holding: verdicts of every defect the schema would share *when laid out alone* stay in memory
+  and are written only once a sweep finishes, by when the bench has checked them. A property test
+  over random subsets pins the superset, and fails against the old whole-set layout. Also:
+  - the orphan cleanup lists the directory rather than globbing it;
+  - a parent `go.work.sum` is hashed;
+  - a workspace member that holds the module no longer hashes the module whole;
+  - redundant hash fields and the compaction sort were removed after the self sweep showed them
+    unobservable.
+- Self sweep of the new code: about 71% before the targeted tests. Surviving now, deliberately:
+  - unreachable I/O error branches;
+  - mutex-release timing that only a concurrent test could observe;
+  - three `//mutest:accept` directives on lines no test of this build can observe.

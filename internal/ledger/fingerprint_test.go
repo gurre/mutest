@@ -61,7 +61,8 @@ func fingerprintsOf(t interface {
 	Fatalf(string, ...any)
 }, root string, settings Settings,
 ) map[string]Fingerprint {
-	prints, err := Fingerprints(root, []string{"alpha", "beta", "gamma", "alpha/nested", "broken"}, fixtureClosures, settings)
+	// broken first, so a package the graph does not know cannot end the loop for the rest.
+	prints, err := Fingerprints(root, []string{"broken", "alpha", "beta", "gamma", "alpha/nested"}, fixtureClosures, settings)
 	if err != nil {
 		t.Fatalf("fingerprinting: %v", err)
 	}
@@ -226,6 +227,7 @@ func TestWhatTheBuildReadsFromOutsideTheModuleIsFound(t *testing.T) {
 	want := []string{
 		"/abs/far",
 		filepath.Join(root, "go.work"),
+		filepath.Join(root, "go.work.sum"),
 		filepath.Join(root, "near"),
 		filepath.Join(root, "other"),
 		filepath.Join(root, "sibling"),
@@ -280,5 +282,107 @@ func TestAModeChangeChangesTheFingerprint(t *testing.T) {
 
 	if before["beta"] == after["beta"] {
 		t.Error("making a testdata file executable left beta's fingerprint alone")
+	}
+}
+
+// TestAWorkspaceMemberHoldingTheModuleDoesNotHashTheModuleWhole covers the exclusion. It exists
+// because a go.work one directory up that uses its own directory names an ancestor of the module,
+// and hashing that whole would put every file of the module into every package's fingerprint: any
+// edit anywhere would re-try everything, which is the incremental sweep undone.
+func TestAWorkspaceMemberHoldingTheModuleDoesNotHashTheModuleWhole(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "module")
+	writeModule(t, root)
+	settings := Settings{Harness: "h", Toolchain: "go", Outside: []string{parent}}
+
+	before := fingerprintsOf(t, root, settings)
+	if err := os.WriteFile(filepath.Join(root, "alpha", "alpha.go"), []byte("package alpha\n\n// edited\n"), 0o600); err != nil {
+		t.Fatalf("editing: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, "sibling.txt"), []byte("beside the module\n"), 0o600); err != nil {
+		t.Fatalf("writing beside the module: %v", err)
+	}
+	after := fingerprintsOf(t, root, settings)
+
+	if before["gamma"] == after["gamma"] {
+		t.Error("a file beside the module in the workspace member changed, and gamma's fingerprint did not")
+	}
+
+	// Only the edit inside the module: gamma does not link alpha, so its fingerprint must hold.
+	before = after
+	if err := os.WriteFile(filepath.Join(root, "alpha", "alpha.go"), []byte("package alpha\n\n// edited again\n"), 0o600); err != nil {
+		t.Fatalf("editing: %v", err)
+	}
+	after = fingerprintsOf(t, root, settings)
+	if before["gamma"] != after["gamma"] {
+		t.Error("an edit to alpha changed gamma's fingerprint through the workspace member that holds the module")
+	}
+}
+
+// TestAgainstAPackageThatLinksTheSameIsStillAnotherFingerprint covers the -against setting when the
+// closures coincide. It exists because alpha links beta, so beta's closure plus alpha is exactly
+// alpha's own: without the setting in the fingerprint, a verdict from beta's tests would be reused
+// as one from alpha's.
+func TestAgainstAPackageThatLinksTheSameIsStillAnotherFingerprint(t *testing.T) {
+	root := t.TempDir()
+	writeModule(t, root)
+
+	own := fingerprintsOf(t, root, Settings{Harness: "h", Toolchain: "go"})
+	against := fingerprintsOf(t, root, Settings{Harness: "h", Toolchain: "go", Against: "beta"})
+
+	if own["alpha"] == against["alpha"] {
+		t.Error("alpha's defects tried by beta's tests share a fingerprint with alpha's own tests")
+	}
+}
+
+// TestAgainstAnUnlinkedPackageStillCoversTheMutatedOne covers the mutated package outside the test
+// package's closure. It exists because -against gamma runs gamma's tests with alpha mutated, and
+// alpha is no part of gamma's closure: leave it out, and an edit to alpha would reuse the verdict.
+func TestAgainstAnUnlinkedPackageStillCoversTheMutatedOne(t *testing.T) {
+	root := t.TempDir()
+	writeModule(t, root)
+	settings := Settings{Harness: "h", Toolchain: "go", Against: "gamma"}
+
+	before := fingerprintsOf(t, root, settings)
+	if err := os.WriteFile(filepath.Join(root, "alpha", "alpha.go"), []byte("package alpha\n\n// edited\n"), 0o600); err != nil {
+		t.Fatalf("editing: %v", err)
+	}
+	after := fingerprintsOf(t, root, settings)
+
+	if before["alpha"] == after["alpha"] {
+		t.Error("an edit to the mutated package left its fingerprint alone because the test package does not link it")
+	}
+}
+
+// TestRenamingALinkedPackageChangesTheFingerprint covers the names of the closure's members. It
+// exists because two directories can hold the same bytes, and a package that links a different one
+// with identical content links different code paths in the import graph — its verdict was not
+// decided by this one.
+func TestRenamingALinkedPackageChangesTheFingerprint(t *testing.T) {
+	root := t.TempDir()
+	writeModule(t, root)
+	if err := os.MkdirAll(filepath.Join(root, "beta2"), 0o750); err != nil {
+		t.Fatalf("creating: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "beta2", "beta.go"), []byte("package beta\n"), 0o600); err != nil {
+		t.Fatalf("writing: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "beta2", "testdata", "golden"), 0o750); err != nil {
+		t.Fatalf("creating: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "beta2", "testdata", "golden", "out.txt"), []byte("golden\n"), 0o600); err != nil {
+		t.Fatalf("writing: %v", err)
+	}
+
+	first, err := Fingerprints(root, []string{"alpha"}, closures{"alpha": {"alpha", "beta"}}, Settings{})
+	if err != nil {
+		t.Fatalf("fingerprinting: %v", err)
+	}
+	second, err := Fingerprints(root, []string{"alpha"}, closures{"alpha": {"alpha", "beta2"}}, Settings{})
+	if err != nil {
+		t.Fatalf("fingerprinting: %v", err)
+	}
+	if first["alpha"] == second["alpha"] {
+		t.Error("linking beta2 instead of an identical beta left alpha's fingerprint alone")
 	}
 }

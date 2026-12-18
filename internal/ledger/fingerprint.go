@@ -22,7 +22,7 @@ type Fingerprint string
 
 // formatVersion changes whenever what a fingerprint covers changes, so a ledger written by a
 // build that covered less is never read as if it covered as much.
-const formatVersion = "mutest-ledger-2"
+const formatVersion = "mutest-ledger-2" //mutest:accept string-literal what it is compared with is a ledger written by another build, which no test of this one has
 
 // Reacher answers which packages of the module a package's test binary links, itself included.
 // It reports false for a package it knows nothing about.
@@ -62,7 +62,7 @@ func Fingerprints(module string, packages []string, reacher Reacher, settings Se
 	prints := map[string]Fingerprint{}
 
 	shared := sha256.New()
-	writeField(shared, formatVersion)
+	writeField(shared, formatVersion) //mutest:accept remove-statement only a ledger from another build, with another version, could tell
 	writeField(shared, settings.Harness)
 	writeField(shared, settings.Toolchain)
 	writeField(shared, settings.Budget.String())
@@ -73,7 +73,7 @@ func Fingerprints(module string, packages []string, reacher Reacher, settings Se
 		}
 	}
 	for _, outside := range settings.Outside {
-		if err := hashPath(shared, outside); err != nil {
+		if err := hashPath(shared, outside, filepath.Clean(module)); err != nil {
 			return prints, err
 		}
 	}
@@ -99,10 +99,10 @@ func Fingerprints(module string, packages []string, reacher Reacher, settings Se
 
 		digest := sha256.New()
 		digest.Write(base)
-		writeField(digest, packageDir)
+		writeField(digest, packageDir) //mutest:accept remove-statement verdicts are keyed by file as well, so two packages sharing a closure cannot share one; this keeps the fingerprints apart regardless
 		for _, member := range closure {
 			sum, seen := directories[member]
-			if !seen {
+			if !seen { //mutest:accept guard-always a memo: computing a directory's digest again gives the same digest
 				var err error
 				sum, err = directoryDigest(module, member)
 				if err != nil {
@@ -131,7 +131,7 @@ func Fingerprints(module string, packages []string, reacher Reacher, settings Se
 // commit and no build reads it. Symbolic links are skipped, as the module copies skip them.
 func directoryDigest(module, packageDir string) ([]byte, error) {
 	digest := sha256.New()
-	if err := walkDirectory(digest, filepath.Join(module, filepath.FromSlash(packageDir)), "", false); err != nil {
+	if err := walkDirectory(digest, filepath.Join(module, filepath.FromSlash(packageDir)), "", false, ""); err != nil {
 		return nil, err
 	}
 
@@ -142,13 +142,12 @@ func directoryDigest(module, packageDir string) ([]byte, error) {
 var versionControl = []string{".git", ".hg", ".svn", ".jj", ".bzr"}
 
 // walkDirectory hashes a directory recursively. With everything false, subdirectories that are
-// packages of their own are left to their own digests; with it true, the whole tree is hashed.
-func walkDirectory(digest hash.Hash, directory, relative string, everything bool) error {
+// packages of their own are left to their own digests; with it true, the whole tree is hashed but
+// for the directory exclude.
+func walkDirectory(digest hash.Hash, directory, relative string, everything bool, exclude string) error {
 	entries, err := os.ReadDir(directory)
-	// Written as absent rather than refused, as a missing file is, so creating it changes the digest.
+	// A missing directory hashes as nothing; creating it with anything in it adds what it holds.
 	if os.IsNotExist(err) {
-		writeField(digest, relative+"/ absent")
-
 		return nil
 	}
 	if err != nil {
@@ -167,7 +166,7 @@ func walkDirectory(digest hash.Hash, directory, relative string, everything bool
 				return err
 			}
 		case entry.IsDir():
-			if slices.Contains(versionControl, name) {
+			if slices.Contains(versionControl, name) || path == exclude {
 				continue
 			}
 			if !everything && name != "testdata" {
@@ -179,8 +178,9 @@ func walkDirectory(digest hash.Hash, directory, relative string, everything bool
 					continue
 				}
 			}
-			writeField(digest, inner+"/")
-			if err := walkDirectory(digest, path, inner, everything); err != nil {
+			// No entry for the directory itself: every file in it is named by its whole path, and an
+			// empty directory changes nothing a build reads.
+			if err := walkDirectory(digest, path, inner, everything, exclude); err != nil {
 				return err
 			}
 		}
@@ -207,12 +207,10 @@ func isPackage(directory string) (bool, error) {
 	return false, nil
 }
 
-// hashPath hashes a file, or a whole directory tree, under its own path.
-func hashPath(digest hash.Hash, path string) error {
+// hashPath hashes a file, or a whole directory tree, under its own path, leaving out exclude.
+func hashPath(digest hash.Hash, path, exclude string) error {
 	info, err := os.Stat(path)
 	if os.IsNotExist(err) {
-		writeField(digest, path+" absent")
-
 		return nil
 	}
 	if err != nil {
@@ -221,19 +219,16 @@ func hashPath(digest hash.Hash, path string) error {
 	if !info.IsDir() {
 		return hashFile(digest, path, path)
 	}
-	writeField(digest, path+"/")
 
-	return walkDirectory(digest, path, path, true)
+	return walkDirectory(digest, path, path, true, exclude)
 }
 
 // hashFile writes a file's name, mode and bytes into the digest. The mode is there because a
 // script in testdata that stops being executable changes what its test does. A file that does not
-// exist is written as absent rather than skipped, so creating one changes the digest.
+// exist hashes as nothing, so creating one — even empty — adds its name and changes the digest.
 func hashFile(digest hash.Hash, path, name string) error {
 	file, err := os.Open(path) //nolint:gosec // a file the module's build reads
 	if os.IsNotExist(err) {
-		writeField(digest, name+" absent")
-
 		return nil
 	}
 	if err != nil {
@@ -326,8 +321,9 @@ func goEnv(module string, environment []string, names ...string) (string, error)
 // local directory a replace directive in go.mod or go.work points at.
 //
 // A change in any of them can turn a kill into a survivor without a file of the module changing,
-// so each is hashed whole into every fingerprint. Only one level is followed: a replacement's own
-// replacements are not.
+// so each is hashed whole into every fingerprint — leaving out the module itself where a workspace
+// member contains it, since its packages are fingerprinted one by one. Replace directives anywhere
+// else, in a replacement's own go.mod for one, are ignored by the go command, so they are here too.
 //
 // Example:
 //
@@ -351,7 +347,7 @@ func OutsideSources(module string, environment []string) ([]string, error) {
 		return sources, err
 	}
 	if workspace = strings.TrimSpace(workspace); workspace != "" && workspace != "off" {
-		sources = append(sources, workspace)
+		sources = append(sources, workspace, workspace+".sum")
 		members, err := localPaths(workspace)
 		if err != nil {
 			return sources, err
